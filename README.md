@@ -11,8 +11,6 @@ and relays their streams to a hub. It is two commands:
   `cams-cli hub play <user> <camera>` asks the hub to have an agent upload a stream.
 
 How it works inside, and the calls it makes to the hub, are in
-[ARCHITECTURE.md](ARCHITECTURE.md); the rules for changing it are
-[AGENTS.md](AGENTS.md). It speaks the contract of
 [cams-api](https://github.com/ontavu/cams-api), and builds on
 [cams-go-utils](https://github.com/ontavu/cams-go-utils),
 [go-swarm](https://github.com/ontavu/go-swarm), and
@@ -43,7 +41,7 @@ is WS-Discovery: a multicast probe sent per interface, over the interfaces the a
 enumerate. Inside a bridge namespace that is one veth, the probe never leaves the host and
 no camera is ever found -- and no port mapping fixes it, because there is no port, only a
 multicast group the container is not on. On a machine that runs Docker the agent will
-also probe every `veth` and bridge it can see and log a failure for each; they are
+also probe every `veth` and `br-` bridge it can see and log a failure for each; they are
 harmless, and the `discover` patterns of the configuration file are how to narrow them.
 For a NAS or a router, `macvlan` is the better answer: a real MAC address on the LAN and
 real multicast, at the cost of naming the parent interface and losing host-to-container
@@ -69,6 +67,13 @@ the one `--interface` names, and records ten seconds of its stream; Ctrl-C ends 
 The address is compared exactly with the one the camera advertises, which `cams-agent`
 logs as the `endpoint`: usually the bare host, with a port only when the camera advertises
 one. It needs `CAMS_ONVIF_PASSWORD`, and takes `CAMS_ONVIF_USER`, `admin` by default.
+
+**Nothing on the link to the hub is encrypted or authenticated yet.** Both endpoints are
+dialled in cleartext gRPC, and `user` is a name the agent asserts and the hub believes:
+whoever can reach the hub can register and upload under any account, and whoever is on the
+path sees the camera list and every packet. Keep the hub on this host, or on a network you
+trust, until [authentication](https://github.com/ontavu/cams/blob/main/TODO.md#1-authentication-and-authorization)
+is built.
 
 The flags of `cams-agent`: `--config`, `--user`, `--control`, `--media`, `--speed`.
 `--speed` shortens the registration loop from five seconds to one, and the check loop --
@@ -119,7 +124,7 @@ The file is JSON, and every field it omits keeps its default:
 | `grace_generations` | `0` | Rescans a discovered camera may miss before it is forgotten; `0` forgets none. |
 | `control.address` | `127.0.0.1:6000` | The hub's control endpoint; `--control` overrides it. |
 | `control.timeout` | `30` | Seconds one registration may take. |
-| `media.address` | `127.0.0.1:6001` | The hub's media endpoint; `--media` overrides it. It has no timeout: an upload lasts as long as the camera plays. |
+| `media.address` | `127.0.0.1:6001` | The hub's media endpoint; `--media` overrides it, and it must differ from `control.address`, or the agent refuses to start. It has no timeout: an upload lasts as long as the camera plays. |
 
 `discover` selects among the interfaces the system reports. Each pattern is a regular
 expression that has to match the whole name, and a leading `!` excludes. The first
@@ -133,8 +138,9 @@ the usual way to narrow it.
 
 `cameras` names devices discovery does not reach. They are reached in addition to the
 discovered ones, are tried again at every rescan until they answer, and are never
-purged. Discovery leaves their addresses alone, so a camera named here keeps its `uuid`
-and its credentials even where discovery sees it too. Two cameras on one address, or
+purged. Discovery leaves their addresses alone, compared as written -- name a camera by
+the address discovery reports, not by a host name -- so a camera named here keeps its
+`uuid` and its credentials even where discovery sees it too. Two cameras on one address, or
 under one `uuid`, stop the agent at start-up. For each:
 
 * `address` is the host, or `host:port` when its ONVIF service is not on port 80. Not a

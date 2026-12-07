@@ -5,7 +5,8 @@ run and configure it. The agent is deployed on each LAN, close to the cameras, a
 the contract of [cams-api] toward the hub.
 
 Its roles:
-* to carry the credentials of the user;
+* to carry the ONVIF credentials of the user's cameras, and the account they are
+  registered under;
 * to discover the devices, and to reach the ones the configuration names;
 * to pilot the local cameras;
 * to register the available streams in a hub;
@@ -14,13 +15,14 @@ Its roles:
 ## What it speaks
 
 On the LAN, to the cameras:
-* [WS Discovery], SOAP messages over multicast UDP (239.255.255.250:3702), probed on each
-  interface the system reports and the `discover` patterns select -- which is why
-  [the image](README.md#the-image) needs the host's network, or a `macvlan`, rather than a
-  bridge;
-* [OnVif] to control the devices and discover their media streams: SOAP over HTTP, at
-  the address the device advertised in its `ProbeMatch` -- usually
-  `http://<host>/onvif/device_service`, on a port of the camera's choosing;
+* [WS Discovery], SOAP messages over multicast UDP (239.255.255.250:3702, and
+  [FF02::C]:3702 on an interface with IPv6), probed on each interface the system reports
+  and the `discover` patterns select; [the image](README.md#the-image) says what that asks
+  of a container;
+* [OnVif] to control the devices and discover their media streams: SOAP over HTTP, always
+  at `http://<host[:port]>/onvif/device_service` -- the host and port of the first address
+  the device advertised in its `ProbeMatch`, and the path ONVIF fixes. The advertised
+  scheme is not kept, so a device whose first address is `https` is not reached;
 * [RTSP] over TCP to negotiate and control the media streams;
 * [RTP] and [RTCP] to consume them: UDP by default, and interleaved on the RTSP
   connection when a camera refuses that. [gortsplib] switches transport on its own,
@@ -32,7 +34,7 @@ the agent:
 
 | Call | Endpoint | What it carries |
 |---|---|---|
-| `Registrar.Register`, unary | `control`, :6000 | the cameras and what they emit, again every `RegisterPeriod` |
+| `Registrar.Register`, unary | `control`, :6000 | one call per camera: its identifier and what it emits, again every `register_period` |
 | `Controller.Control`, a stream the agent opens | `control`, :6000 | `PLAY` and `STOP`, pushed down by the hub |
 | `Uploader.MediaUpload`, a client stream | `media`, :6001 | one call per stream being uploaded: the SDP, then the raw RTP and RTCP packets |
 
@@ -46,9 +48,11 @@ A camera offers several ONVIF profiles, and `chooseProfile`, in `camagent/profil
 picks the one to pull. It prefers **H.264** whenever one is offered: the agent relays the
 stream exactly as the camera encodes it, so the encoding it picks is the one that has to
 be played, and H.265 plays in far fewer places than H.264. A camera that offers nothing
-but H.265 is carried anyway. Among the profiles of the best encoding on offer, the
-smallest frame at least `minSubstreamHeight` tall wins, and the token breaks a tie, so
-the order is total and a camera does not change codec between two reconnects.
+but H.265 is carried anyway, and so is JPEG. A profile with no stream URI does not
+compete. Among the profiles of the best encoding on offer, the smallest frame at least
+`minSubstreamHeight` tall wins, or the largest when none is that tall, and the token
+breaks a tie, so the order is total and a camera does not change codec between two
+reconnects.
 
 ## Internal agents
 
@@ -69,7 +73,7 @@ The internal agents:
 
 Each agent has a controller structure acting as a client, which owns the wire protocol
 of that agent. `main()` owns the upstream and LAN agents; the LAN agent owns the camera
-agents. An owner that exits leaves no agent of its own running. A camera agent that stops
+agents. A camera agent that stops
 on its own -- its upload to the hub broke, say -- is forgotten by the LAN agent, and the
 next rescan learns the camera again.
 
@@ -146,8 +150,7 @@ flowchart LR
 
 ## References
 
-RTSP is handled by upstream [gortsplib], which is very good and moves fast; the agent
-depends on it rather than on a fork of it.
+RTSP is handled by upstream [gortsplib], which is very good and moves fast.
 
 * RTSP [rfc2326], RTP and RTCP [rfc3550]
 * RTP payload formats: H.264 [rfc6184], HEVC [rfc7798]

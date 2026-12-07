@@ -62,7 +62,7 @@ they are owned and what crosses between them. The rules for changing them, over 
    `lanctrl` -- because a controller drags nothing behind it. Naming another *agent*
    package is what is forbidden, and the check is mechanical: `ci/check.sh` lists, for
    each of `camagent`, `lanagent` and `upagent`, every package other than a `main` that
-   imports it, and fails on the first one.
+   imports it, and fails if there is any, naming every one. Test files are not checked.
 2. **The controller package owns the vocabulary; `agentbus` owns the framing.** The
    vocabulary cannot live in the agent, or every holder of a controller would pull the
    agent in transitively. The framing is shared so that the awkward parts of rule 7 exist
