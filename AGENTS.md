@@ -2,7 +2,8 @@
 
 Read [README.md](README.md) first: what the agent and `cams-cli` are, how they are built,
 run and configured. [ARCHITECTURE.md](ARCHITECTURE.md) is what the agent is made of. This
-file holds the rules for changing it.
+file holds the rules for changing it; [The documents here](#the-documents-here) says which
+of the three owns what.
 
 ## Commands
 
@@ -10,17 +11,16 @@ file holds the rules for changing it.
 ci/check.sh     # everything CI checks
 ```
 
-It runs gofmt, `go vet`, the build of both commands, the import rule of the agent
-packages (below), `go test -race` and the `go mod tidy` check, and refuses a run that
-changed the working tree. `.github/workflows/ci.yml` runs it, then builds the image. The
+The script is the list of what is checked, and it refuses a run that changed the working
+tree. `.github/workflows/ci.yml` runs it, and builds the image in a job of its own. The
 image is the one check the script cannot run, since it needs Docker; add any other check
 to the script, never to the workflow alone.
 
-`go.mod` declares Go **1.26.7** as the language floor. CI and the image build with the
-release pinned in `.github/workflows/ci.yml` and in the `Dockerfile`, and the two pins
-move together. Keep the floor at or below that, and do not raise it past the locally
-installed toolchain without intending to: with `GOTOOLCHAIN=auto`, Go then downloads a
-toolchain silently on the next build.
+The `go` line of `go.mod` is the language floor. CI and the image build with the release
+pinned in `.github/workflows/ci.yml` and in the `Dockerfile`, and the two pins move
+together. Keep the floor at or below that, and do not raise it past the locally installed
+toolchain without intending to: with `GOTOOLCHAIN=auto`, Go then downloads a toolchain
+silently on the next build.
 
 ## What may be imported, and by whom
 
@@ -40,6 +40,10 @@ is under the AGPL-3.0, and the hub is proprietary: linking this code would put t
 under the AGPL. What both sides need belongs in cams-go-utils, or in cams-api if it is
 part of the contract.
 
+RTSP comes from upstream [gortsplib](https://github.com/bluenviron/gortsplib), **never from
+a fork of it**. The agent once depended on a modified copy, for the hooks `ListenPacket`,
+`DialContext` and `Tunnel`, and all three are upstream now.
+
 `cams-go-utils` knows nothing of the contract, so its gRPC helpers apply no keepalive
 unless told to. **Every `utils.DialInsecure` passes `wire.DialOptions()...`.** A dial that
 forgets them still connects. It just has no keepalive, so behind a NAT the agent becomes
@@ -47,9 +51,9 @@ the zombie that cams-api's `wire/keepalive.go` describes.
 
 ## The agents talk over the bus, not through each other
 
-`ARCHITECTURE.md` describes `cams-agent` as a set of internal agents exchanging plain
-text commands over a [Mangos](https://github.com/nanomsg/mangos) bus. All three are
-converted -- camera, LAN, upstream. The pattern:
+[ARCHITECTURE.md](ARCHITECTURE.md#internal-agents) says what the internal agents are, how
+they are owned and what crosses between them. The rules for changing them, over the
+[Mangos](https://github.com/nanomsg/mangos) bus they exchange plain text commands on:
 
 1. **An agent package is imported by `main` and nothing else.** Everything else holds a
    controller. `main` builds each pair and injects a factory, which is why
@@ -63,10 +67,9 @@ converted -- camera, LAN, upstream. The pattern:
    vocabulary cannot live in the agent, or every holder of a controller would pull the
    agent in transitively. The framing is shared so that the awkward parts of rule 7 exist
    in exactly one place.
-3. **Ownership is a tree, and an owner joins what it started.** `main` owns the upstream
-   and LAN agents; the LAN agent owns the camera agents. Every path out of a `Run` has to
-   leave nothing of its own behind, which means the teardown belongs in a `defer` rather
-   than at the end of the happy path.
+3. **Ownership is a tree, and an owner joins what it started.** Every path out of a `Run`
+   has to leave nothing of its own behind, which means the teardown belongs in a `defer`
+   rather than at the end of the happy path.
 4. **An agent depends on no other agent, and on no channel it did not create.** Where it
    needs a neighbour it depends on the interface the neighbour's controller package
    declares -- `camctrl.CameraController`, `lanctrl.LanController` -- and `main` injects
@@ -95,9 +98,9 @@ converted -- camera, LAN, upstream. The pattern:
    be refused. It also means an agent that is built and then abandoned must be `Close`d,
    or its endpoint leaks.
 6. **The media does not travel on the control bus.** `agentbus` is REQ/REP and
-   synchronous; media is PUSH/PULL through `mediabus`, where the camera is the active
-   side and the upstream binds. The queue that bounds the media in flight is the PUSH
-   socket's own, and the camera's send is where an overflow is counted.
+   synchronous; media goes through `mediabus`, which is PUSH/PULL. The queue that bounds
+   the media in flight is the PUSH socket's own, and the camera's send is where an
+   overflow is counted.
 7. **Requests are at most once.** A `req` socket resends after a minute by default, which
    would replay a command that is not idempotent. Retry is disabled and a receive
    deadline is set instead. The corollary is that a command whose peer disappears while
@@ -270,3 +273,12 @@ runs on the tag as on any other push.
 **Never move or recreate a tag.** The Go checksum database remembers the first content it
 saw for a version, so a moved tag fails `go install` for everyone who already fetched it.
 A mistake is fixed by the next version.
+
+## The documents here
+
+* **The README is what the agent and `cams-cli` are and how to run them;
+  `ARCHITECTURE.md` is what the agent is made of; this file is what must stay true when
+  either changes.** A fact lives in the one that owns it and is linked from the others.
+  The ownership tree of the agents is described in `ARCHITECTURE.md`, and the rule that
+  an owner joins what it started is here; why the image needs the host's network is in
+  the README, and nowhere else.

@@ -4,14 +4,14 @@ A LAN agent for ONVIF cameras: what runs on the user's own network, beside the c
 and relays their streams to a hub. It is two commands:
 
 * **`cams-agent`** discovers the ONVIF cameras it can see, registers their streams with the
-  hub's control endpoint (`Registrar` and `Controller`, `:6000` by default), and uploads a
-  stream to its media endpoint (`Uploader`, `:6001`) when it is told to. It only dials
-  out, which is what lets it live behind a NAT.
+  hub, and uploads a stream when it is told to. It only dials out, which is what lets it
+  live behind a NAT.
 * **`cams-cli`** is the client for one-off work. `cams-cli cam play` finds a camera and
   records its stream into a [capture archive](#the-capture-archive), with no hub at all.
   `cams-cli hub play <user> <camera>` asks the hub to have an agent upload a stream.
 
-How it works inside is [ARCHITECTURE.md](ARCHITECTURE.md); the rules for changing it are
+How it works inside, and the calls it makes to the hub, are in
+[ARCHITECTURE.md](ARCHITECTURE.md); the rules for changing it are
 [AGENTS.md](AGENTS.md). It speaks the contract of
 [cams-api](https://github.com/ontavu/cams-api), and builds on
 [cams-go-utils](https://github.com/ontavu/cams-go-utils),
@@ -58,9 +58,9 @@ cams-cli cam play <host[:port]>         # record a camera, with no hub
 ```
 
 `<user>` is the agent's configured user, `plop` by default. `<camera>` is the identifier
-the camera is registered under: the endpoint reference it advertises (`urn:uuid:...`), or
-the `uuid` the configuration gave it. `cams-agent` logs it as the `key` of each device it
-adds, beside its `endpoint`. `hub play` reaches the hub at `127.0.0.1:6000` unless
+the camera is registered under, which `cams-agent` logs as the `key` of each device it
+adds, beside its `endpoint`; the `uuid` of a [configured camera](#configuration) sets it.
+`hub play` reaches the hub at `127.0.0.1:6000` unless
 `--control` names another. The hub reaches an agent only through the control stream the
 agent opened, so `hub play` fails until that stream is up.
 
@@ -140,9 +140,9 @@ under one `uuid`, stop the agent at start-up. For each:
 * `address` is the host, or `host:port` when its ONVIF service is not on port 80. Not a
   URL: the device service is reached at `http://<address>/onvif/device_service`.
 * `uuid` is the identifier the camera is registered under, the `<camera>` of
-  `hub play`. Left out, the device is asked for its endpoint reference, which is the
-  identifier discovery would have reported; a camera that cannot answer that needs it
-  set.
+  `hub play`. Left out, the device is asked for its endpoint reference (`urn:uuid:...`),
+  which is the identifier discovery would have reported; a camera that cannot answer that
+  needs it set.
 * `user` and `password` replace the agent's ONVIF credentials for that camera, each on
   its own.
 

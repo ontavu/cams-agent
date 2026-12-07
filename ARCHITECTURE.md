@@ -1,10 +1,8 @@
 # Architecture
 
-What `cams-agent` is made of. The agent is deployed on each LAN, close to the cameras. It
-discovers them, registers their streams with the hub's control endpoint (`:6000` by
-default), and uploads a stream to its media endpoint (`:6001`) when it is told to. Both
-speak the contract of [cams-api]. It never accepts a connection: it dials out, which is
-what lets it live behind a NAT.
+What `cams-agent` is made of. [README.md](README.md) says what it is and how to install,
+run and configure it. The agent is deployed on each LAN, close to the cameras, and speaks
+the contract of [cams-api] toward the hub.
 
 Its roles:
 * to carry the credentials of the user;
@@ -17,8 +15,9 @@ Its roles:
 
 On the LAN, to the cameras:
 * [WS Discovery], SOAP messages over multicast UDP (239.255.255.250:3702), probed on each
-  interface the system reports and the `discover` patterns select -- which is why the
-  agent needs the host's network, or a `macvlan`, rather than a bridge;
+  interface the system reports and the `discover` patterns select -- which is why
+  [the image](README.md#the-image) needs the host's network, or a `macvlan`, rather than a
+  bridge;
 * [OnVif] to control the devices and discover their media streams: SOAP over HTTP, at
   the address the device advertised in its `ProbeMatch` -- usually
   `http://<host>/onvif/device_service`, on a port of the camera's choosing;
@@ -141,16 +140,14 @@ flowchart LR
 | `errkind/` | The kinds of failure a caller may branch on, as sentinels to wrap with `%w`. Imports nothing of this module. |
 | `upagent/` | The agent holding the link to the hub: registrations out, `Play`/`Stop` in. Imported only by `main`. |
 | `upctrl/` | The controller of the upstream agent: `PING` and `STATE`, nothing more. |
-| `transport/` | A raw UDP socket pair. Unused since the move to gortsplib v5. |
+| `transport/` | A raw UDP socket pair, which nothing imports. |
 | `ci/check.sh` | Everything CI checks; see [AGENTS.md](AGENTS.md). |
 | `Dockerfile` | The image of `cams-agent` and `cams-cli`; see [README.md](README.md). |
 
 ## References
 
-RTSP is handled by upstream [gortsplib] v5, which is very good and moves fast; the agent
-depends on it rather than on a fork of it. The agent used to depend on a modified copy.
-Do not reintroduce a fork: the hooks that motivated it (`ListenPacket`, `DialContext`,
-`Tunnel`) are all upstream now.
+RTSP is handled by upstream [gortsplib], which is very good and moves fast; the agent
+depends on it rather than on a fork of it.
 
 * RTSP [rfc2326], RTP and RTCP [rfc3550]
 * RTP payload formats: H.264 [rfc6184], HEVC [rfc7798]
