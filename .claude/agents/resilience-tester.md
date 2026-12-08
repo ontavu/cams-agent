@@ -131,7 +131,8 @@ on a broken fixture.
 Run it and quote what it printed: the goroutine dump of a hang, the panic trace, the
 timeline of a retry. A finding with no reproducer is not a finding. A defect that you can
 see by reading but cannot trigger is reported separately, as **suspected**, with what
-stopped you triggering it, and left for `go-reviewer`.
+stopped you triggering it, and left for `go-reviewer`, or for `untrusted-input` when it
+is about what a peer's input can reach.
 
 ```
 GOWORK=off go test -race -count=1 -timeout 2m ./<package>/...
