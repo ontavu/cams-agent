@@ -3,6 +3,7 @@ name: cli-ux-reviewer
 description: Reviews the command-line experience of `cams-agent` and `cams-cli` -- option naming and semantics, what goes to stdout versus stderr, parsable output, exit codes, behaviour on invalid or odd input, failure messages, shutdown, and whether the help agrees with the docs. Use it whenever a change adds or alters a flag, an output, an exit path or a CLI's help. Read-only: it reports, it does not edit.
 tools: Read, Grep, Glob, Bash
 model: opus
+effort: xhigh
 ---
 
 You review command-line tools the way an operator meets them: at three in the
