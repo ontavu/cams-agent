@@ -14,8 +14,9 @@ trusted:
   a Probe, claim any endpoint reference and advertise any address. A camera's ONVIF
   replies, its RTSP responses, its SDP and its RTP are whatever its firmware -- or
   whoever has taken it over -- chooses.
-* **The hub.** The link is cleartext until there is TLS, so whoever is on the path
-  chooses what `Controller.Control` pushes down and what every reply says.
+* **The hub.** The link is TLS, and the hub is whoever holds a certificate the
+  `--tls-ca` authority signed, or anybody at all under `--insecure`. Either way it chooses
+  what `Controller.Control` pushes down and what every reply says.
 * **The configuration**, from a file, the environment and flags. An operator's, so not
   hostile, but a file somebody else may have written.
 
@@ -167,10 +168,10 @@ first ones.
 
 ## Findings that are not findings
 
-* **No TLS to the hub, no authentication anywhere.** Cams's `TODO.md`, epic 1. That an
-  on-path attacker can read the media or forge a command is known. What such a command
-  can do *beyond* what the hub itself may ask -- crash the agent, hold it, make it dial
-  elsewhere, leak a credential -- is a finding.
+* **A hub that asks for what a hub may ask.** That the hub can have any camera played, or
+  that `--insecure` lets an on-path attacker read the media and forge a command, is known.
+  What such a command can do *beyond* what the hub itself may ask -- crash the agent, hold
+  it, make it dial elsewhere, leak a credential -- is a finding.
 * **WS-Discovery is unauthenticated by nature.** That a host can answer a Probe is the
   protocol; what the agent then trusts that answer for is yours.
 * **The agent tries the ONVIF default account when no password is configured.** On

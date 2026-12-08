@@ -40,7 +40,9 @@ import (
 	"github.com/ontavu/cams-go-utils/utils"
 	"github.com/ontavu/go-swarm"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // controlStream is the receiving half of the hub's command stream.
@@ -76,6 +78,9 @@ type Agent struct {
 // Binding here rather than in Run lets a controller be created straight away: a
 // mangos dial is synchronous and an unbound endpoint refuses it.
 func New(cfg Config, lan lanctrl.LanController, bindURL string) (*Agent, error) {
+	if cfg.Dial == nil {
+		return nil, fmt.Errorf("upstream config: a dialer %w", errkind.ErrNotValid)
+	}
 	us := &Agent{cfg: cfg, lan: lan}
 
 	bus, err := agentbus.Listen("upstream", bindURL)
@@ -170,7 +175,7 @@ func (us *Agent) connectAndServe(ctx context.Context) {
 		Str("endpoint", us.cfg.ControlAddress).
 		Msg("up")
 
-	cnx, err := utils.DialInsecure(ctx, us.cfg.ControlAddress, wire.DialOptions()...)
+	cnx, err := us.cfg.Dial(ctx, us.cfg.ControlAddress)
 	if err != nil {
 		utils.Logger.Error().Err(err).Str("action", "dial").Msg("up")
 		return
@@ -373,8 +378,27 @@ func (us *Agent) registerAll(ctx context.Context, client registrar) error {
 			_, err := client.Register(callCtx, &inReq)
 			return err
 		}(); err != nil {
-			return fmt.Errorf("register: %w", err)
+			return fmt.Errorf("register: %w%s", err, registrationHint(err, us.cfg.User))
 		}
 	}
 	return nil
+}
+
+// registrationHint says what a refused registration most likely means, for the
+// two refusals an agent can do something about.
+//
+// The hub knows an agent by the account of its certificate, which the proxy in
+// front of it writes into every call, and requires each registration's body to
+// name the same one. The agent takes its account from that same certificate, so
+// the two disagree only when something between them was changed by hand.
+func registrationHint(err error, user string) string {
+	switch status.Code(err) {
+	case codes.PermissionDenied:
+		return fmt.Sprintf(" (the hub knows this agent by another account than %q:"+
+			" the account is the DNS name of its certificate)", user)
+	case codes.Unauthenticated:
+		return " (the hub did not accept this agent's certificate)"
+	default:
+		return ""
+	}
 }

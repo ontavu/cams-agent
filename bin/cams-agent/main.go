@@ -36,7 +36,7 @@ import (
 
 func main() {
 	var flagSpeed bool
-	var flagConfig, flagUser, flagControl, flagMedia string
+	var flags agentFlags
 
 	cmd := &cobra.Command{
 		Use:   "cams-agent",
@@ -46,7 +46,11 @@ func main() {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			zerolog.SetGlobalLevel(zerolog.TraceLevel)
 
-			cfg, err := loadConfig(flagConfig, flagUser, flagControl, flagMedia)
+			cfg, err := loadConfig(flags)
+			if err != nil {
+				return err
+			}
+			dial, err := newDialer(cfg.TLS, flags.insecure)
 			if err != nil {
 				return err
 			}
@@ -54,11 +58,15 @@ func main() {
 				cfg.RegisterPeriod = 1
 				cfg.CheckPeriod = 1
 			}
+			if flags.insecure {
+				utils.Logger.Warn().Str("account", cfg.User).
+					Msg("cleartext to the hub: any account can be claimed, and every packet read on the way")
+			}
 			ctx, cancel := signal.NotifyContext(
 				context.Background(), syscall.SIGTERM, syscall.SIGINT)
 			defer cancel()
 
-			return runAgent(ctx, cfg)
+			return runAgent(ctx, cfg, dial)
 		},
 	}
 
@@ -70,18 +78,34 @@ func main() {
 	cmd.Flags().BoolVarP(&flagSpeed, "speed", "s", false,
 		"TEST: one-second registration and check loops; the LAN rescan is unaffected")
 
-	// The four settings a deployment cannot avoid varying. Everything else the
-	// agent has -- the interface patterns, the statically configured cameras,
-	// the three periods -- is a line in the configuration file, because a flag
-	// per field is a command line nobody can read and this process has fifteen.
-	cmd.Flags().StringVarP(&flagConfig, "config", "f", "",
+	// The settings a deployment cannot avoid varying. Everything else the agent
+	// has -- the interface patterns, the statically configured cameras, the
+	// three periods -- is a line in the configuration file, because a flag per
+	// field is a command line nobody can read and this process has fifteen.
+	cmd.Flags().StringVarP(&flags.config, "config", "f", "",
 		"JSON configuration file; every field it omits keeps its default")
-	cmd.Flags().StringVarP(&flagUser, "user", "u", "",
-		"the account these cameras are registered under")
-	cmd.Flags().StringVar(&flagControl, "control", "",
-		"the hub's control endpoint, host:port: the registrations and the Play/Stop commands")
-	cmd.Flags().StringVar(&flagMedia, "media", "",
-		"the hub's media endpoint, host:port, which the streams are uploaded to")
+	cmd.Flags().StringVarP(&flags.user, "user", "u", "",
+		"the account these cameras are registered under; over TLS, the certificate's, "+
+			"and another is refused")
+	cmd.Flags().StringVar(&flags.control, "control", "",
+		"the hub's endpoint for agents, host:port: the registrations, the Play/Stop commands, "+
+			"and the uploads unless --media names another (default "+DefaultControlAddr+")")
+	cmd.Flags().StringVar(&flags.media, "media", "",
+		"the hub's endpoint for the uploads, host:port (default the --control address; "+
+			DefaultInsecureMediaAddr+" with --insecure, where the hub has no proxy)")
+
+	// Paths, never the content: a key on a command line is visible in ps.
+	cmd.Flags().StringVar(&flags.tls.CA, "tls-ca", "",
+		"PEM file of the authority the hub's certificate must chain to; the system's when empty")
+	cmd.Flags().StringVar(&flags.tls.Cert, "tls-cert", "",
+		"PEM file of this agent's certificate, whose one DNS name is its account")
+	cmd.Flags().StringVar(&flags.tls.Key, "tls-key", "",
+		"PEM file of this agent's private key")
+	cmd.Flags().StringVar(&flags.tls.ServerName, "tls-server-name", "",
+		"the name the hub's certificate must carry, when it is not the endpoints' host")
+	cmd.Flags().BoolVar(&flags.insecure, "insecure", false,
+		"dial the hub in cleartext, with no certificate: only for a hub with no proxy in "+
+			"front of it, on a network you trust")
 
 	if err := cmd.Execute(); err != nil {
 		utils.Logger.Fatal().Err(err).Str("action", "aborting").Msg("agent")
@@ -90,48 +114,79 @@ func main() {
 	}
 }
 
+// agentFlags is what the command line says. An empty string is a flag that was
+// not given, and changes nothing.
+type agentFlags struct {
+	config, user, control, media string
+	tls                          TLSConfig
+	insecure                     bool
+}
+
 // loadConfig resolves the configuration from the four places it can come from,
 // in the order a deployment expects: the compiled-in defaults, then the file,
 // then the environment, then the flags. Later wins, and the two that carry a
 // credential -- the environment and the file -- are the two a command line does
 // not expose.
 //
-// This closes the FIXME that stood here for as long as the agent existed.
-// AgentConfig could already parse a file and nothing called it, so every one of
-// its fields was reachable only by editing DefaultConfig() and rebuilding: the
-// agent ran as user "plop" against a hub on its own loopback, which is precisely
-// the arrangement a LAN agent is not in.
-func loadConfig(path, user, control, media string) (AgentConfig, error) {
+// The account is settled last, once every source has spoken: see
+// resolveAccount. --insecure is a flag and nothing else, so that cleartext is
+// always asked for on the command line, where it can be seen.
+func loadConfig(flags agentFlags) (AgentConfig, error) {
 	cfg := DefaultConfig()
 
-	if path != "" {
-		if err := cfg.LoadFile(path); err != nil {
-			return cfg, fmt.Errorf("config %q: %w", path, err)
+	if flags.config != "" {
+		if err := cfg.LoadFile(flags.config); err != nil {
+			return cfg, fmt.Errorf("config %q: %w", flags.config, err)
 		}
 	}
 
 	cfg.LoadEnv()
 
-	if user != "" {
-		cfg.User = user
+	if flags.user != "" {
+		cfg.User = flags.user
 	}
-	if control != "" {
-		cfg.UpstreamControl.Address = control
+	if flags.control != "" {
+		cfg.UpstreamControl.Address = flags.control
 	}
-	if media != "" {
-		cfg.UpstreamMedia.Address = media
+	if flags.media != "" {
+		cfg.UpstreamMedia.Address = flags.media
+	}
+	for _, f := range []struct {
+		to   *string
+		from string
+	}{
+		{&cfg.TLS.CA, flags.tls.CA},
+		{&cfg.TLS.Cert, flags.tls.Cert},
+		{&cfg.TLS.Key, flags.tls.Key},
+		{&cfg.TLS.ServerName, flags.tls.ServerName},
+	} {
+		if f.from != "" {
+			*f.to = f.from
+		}
 	}
 
-	// The two upstreams are two endpoints and are not interchangeable -- the
-	// control endpoint answers MediaUpload with Unimplemented -- so an agent
-	// pointed at one address for both uploads nothing and says nothing about
-	// why.
-	if cfg.UpstreamControl.Address == cfg.UpstreamMedia.Address {
+	// Through the proxy the two upstreams are one address, which routes each call
+	// by its service. Without it they are two processes, and not
+	// interchangeable -- the control plane answers MediaUpload with
+	// Unimplemented -- so an agent pointed at one address for both would upload
+	// nothing and say nothing about why.
+	switch {
+	case cfg.UpstreamMedia.Address != "":
+	case flags.insecure:
+		cfg.UpstreamMedia.Address = DefaultInsecureMediaAddr
+	default:
+		cfg.UpstreamMedia.Address = cfg.UpstreamControl.Address
+	}
+	if flags.insecure && cfg.UpstreamControl.Address == cfg.UpstreamMedia.Address {
 		return cfg, fmt.Errorf(
-			"control and media are the same address (%s); they are two processes",
+			"control and media are the same address (%s); with --insecure there is no proxy, "+
+				"and they are two processes",
 			cfg.UpstreamControl.Address)
 	}
 
+	if err := cfg.resolveAccount(flags.insecure); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
 }
 
@@ -178,7 +233,7 @@ func (b *cameraBundle) Close() error {
 // newCameraFactory is the only place in the process that knows how a camera is
 // assembled. Handing this closure to the LAN agent is what keeps camagent out
 // of every other package.
-func newCameraFactory(cfg AgentConfig) lanagent.CameraFactory {
+func newCameraFactory(cfg AgentConfig, dial upagent.Dialer) lanagent.CameraFactory {
 	return func(appliance sdk.Appliance, auth networking.ClientAuth) (camctrl.CameraController, lanagent.CameraAgent, error) {
 		camID := appliance.GetUUID()
 		busURL := camBusURL(camID)
@@ -186,7 +241,7 @@ func newCameraFactory(cfg AgentConfig) lanagent.CameraFactory {
 
 		// The media upstream binds first: it is the passive side, and the
 		// camera dials it once it has a stream to push.
-		sink, err := NewGrpcMediaSink(cfg.User, camID, cfg.UpstreamMedia.Address, mediaURL)
+		sink, err := NewGrpcMediaSink(cfg.User, camID, cfg.UpstreamMedia.Address, dial, mediaURL)
 		if err != nil {
 			return nil, nil, fmt.Errorf("media sink: %w", err)
 		}
@@ -225,10 +280,10 @@ const (
 	upBusURL  = "inproc://cams/upstream"
 )
 
-func runAgent(ctx context.Context, cfg AgentConfig) error {
+func runAgent(ctx context.Context, cfg AgentConfig, dial upagent.Dialer) error {
 	// The LAN agent binds its endpoint here, so the controller below can dial
 	// it before anything is scheduled.
-	lan, err := lanagent.New(cfg.lan(), newCameraFactory(cfg), lanBusURL)
+	lan, err := lanagent.New(cfg.lan(), newCameraFactory(cfg, dial), lanBusURL)
 	if err != nil {
 		return fmt.Errorf("lan agent: %w", err)
 	}
@@ -248,12 +303,12 @@ func runAgent(ctx context.Context, cfg AgentConfig) error {
 
 	// The upstream agent reaches the LAN through its controller and knows
 	// nothing else about it.
-	upstream, err := upagent.New(cfg.upstream(), lanCli, upBusURL)
+	upstream, err := upagent.New(cfg.upstream(dial), lanCli, upBusURL)
 	if err != nil {
 		return fmt.Errorf("upstream agent: %w", err)
 	}
 
-	utils.Logger.Info().Str("action", "starting").Msg("agent")
+	utils.Logger.Info().Str("action", "starting").Str("account", cfg.User).Msg("agent")
 
 	swarm.EnsembleRun(ctx, upstream.Run, lan.Run)
 

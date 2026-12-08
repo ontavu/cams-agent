@@ -33,8 +33,16 @@ import (
 	"github.com/ontavu/cams-api/pb"
 	"github.com/ontavu/cams-api/wire"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
+
+// errNoHub is what refuseDial answers.
+var errNoHub = errors.New("no hub in this test")
+
+// refuseDial is the dialer of the tests that never reach a hub.
+func refuseDial(context.Context, string) (*grpc.ClientConn, error) { return nil, errNoHub }
 
 // fakeLan stands in for lanctrl.Client. Standing it in is the point of the
 // LanController interface: no socket to the LAN agent is involved here.
@@ -144,7 +152,7 @@ func testURL(t *testing.T) string {
 func newAgent(t *testing.T, lan lanctrl.LanController) *Agent {
 	t.Helper()
 
-	us, err := New(Config{User: "someone"}, lan, testURL(t))
+	us, err := New(Config{User: "someone", Dial: refuseDial}, lan, testURL(t))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -380,7 +388,7 @@ func serveAgent(t *testing.T) (*Agent, upctrl.UpstreamController) {
 	t.Helper()
 
 	url := testURL(t)
-	us, err := New(Config{User: "someone"}, &fakeLan{}, url)
+	us, err := New(Config{User: "someone", Dial: refuseDial}, &fakeLan{}, url)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -667,5 +675,46 @@ func TestEncodingToPB(t *testing.T) {
 		if got := encodingToPB(tc.in); got != tc.want {
 			t.Fatalf("encodingToPB(%q) = %v, want %v", string(tc.in), got, tc.want)
 		}
+	}
+}
+
+// No zero value means cleartext: an agent with no dialer is refused rather than
+// given a default one.
+func TestNew_RefusesAConfigWithoutADialer(t *testing.T) {
+	us, err := New(Config{User: "someone"}, &fakeLan{}, testURL(t))
+	if err == nil {
+		if cerr := us.Close(); cerr != nil {
+			t.Errorf("agent close: %v", cerr)
+		}
+		t.Fatal("an agent with no dialer was built")
+	}
+}
+
+// A refusal the agent can act on says what it means; any other is left alone.
+func TestRegisterAll_HintsAtTheAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"another account", status.Error(codes.PermissionDenied, "registration for \"a\" from \"b\""),
+			"the DNS name of its certificate"},
+		{"no certificate", status.Error(codes.Unauthenticated, "no client certificate"),
+			"did not accept this agent's certificate"},
+		{"anything else", status.Error(codes.Unavailable, "down"), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			us := newAgent(t, &fakeLan{ids: []string{"cam"}})
+			err := us.registerAll(context.Background(), &fakeRegistrar{err: tc.err})
+			if status.Code(err) != status.Code(tc.err) {
+				t.Fatalf("registerAll() = %v, want the hub's code %v kept", err, status.Code(tc.err))
+			}
+			if tc.want != "" && !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("registerAll() = %v, want a hint containing %q", err, tc.want)
+			}
+			if tc.want == "" && strings.Contains(err.Error(), "(the hub") {
+				t.Fatalf("registerAll() = %v, hints where it has nothing to say", err)
+			}
+		})
 	}
 }

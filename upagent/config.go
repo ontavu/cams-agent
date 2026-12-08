@@ -15,7 +15,17 @@
 
 package upagent
 
-import "time"
+import (
+	"context"
+	"time"
+
+	"google.golang.org/grpc"
+)
+
+// Dialer opens a connection to the hub. It is the binary's to build, because it
+// carries the transport security -- the agent's certificate, the authority the
+// hub's must chain to -- and this package knows nothing of either.
+type Dialer func(ctx context.Context, endpoint string) (*grpc.ClientConn, error)
 
 // Defaults applied when a period is left at zero.
 const (
@@ -34,11 +44,16 @@ const (
 // configuration onto this.
 type Config struct {
 	// User identifies the account the local streams belong to. It travels as
-	// gRPC metadata on every call, and inside each registration.
+	// gRPC metadata on every call, and inside each registration, where the hub
+	// requires it to agree with the account it knows the agent by.
 	User string
 
 	// ControlAddress is the hub's control plane, as host:port.
 	ControlAddress string
+
+	// Dial reaches ControlAddress. Required: New refuses a Config without one,
+	// so that no zero value means cleartext.
+	Dial Dialer
 
 	// RegisterPeriod is how often the local streams are announced again.
 	RegisterPeriod time.Duration
@@ -52,7 +67,7 @@ type Config struct {
 	// It deliberately does not apply to the control stream or to a media
 	// upload: those are long-lived by design, and a deadline on them would cut
 	// a healthy connection. Their liveness comes from the gRPC keepalive
-	// wire.DialOptions passes to utils.DialInsecure.
+	// wire.DialOptions gives the dial.
 	RequestTimeout time.Duration
 }
 

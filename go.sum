@@ -60,8 +60,8 @@ github.com/mattn/go-isatty v0.0.20 h1:xfD0iDuEKnDkl03q4limB+vH+GxLEtL/jb4xVJSWWE
 github.com/mattn/go-isatty v0.0.20/go.mod h1:W+V8PltTTMOvKvAeJH7IuucS94S2C6jfK/D7dTCTo3Y=
 github.com/ontavu/cams-api v1.0.1 h1:zZFpbjdVtGA8PA8Hu42DQtyAgd5QM2OIODVgmLLf0WY=
 github.com/ontavu/cams-api v1.0.1/go.mod h1:4s6boZI5aIsRmPgMPC7b1doyrRJosUoAgtYe7OPPlZY=
-github.com/ontavu/cams-go-utils v0.4.0 h1:jXtG9Ul/FNkA42MUgZHB4MmIvESMemtp4L62aAQxvso=
-github.com/ontavu/cams-go-utils v0.4.0/go.mod h1:AdKr+l7T0BkL+cSEE6S9IJkpqKyfaMJjTJbZ9Xomo/I=
+github.com/ontavu/cams-go-utils v0.5.0 h1:faN6A2woV0uFttEp6TwSvSVoMRTmzD4A1LylFHfQW5E=
+github.com/ontavu/cams-go-utils v0.5.0/go.mod h1:AdKr+l7T0BkL+cSEE6S9IJkpqKyfaMJjTJbZ9Xomo/I=
 github.com/ontavu/go-swarm v0.1.0 h1:HD9vWd66Z6Y3I6E9VwvKrw6ppPwMIUhinaBNmKHUARs=
 github.com/ontavu/go-swarm v0.1.0/go.mod h1:vSC2UgMO3dQXOwwB+f+EwRP+SWC7Isr87fP8nIi67o0=
 github.com/ontavu/go-wsd/v2 v2.0.0 h1:1eor1OC1RzfpewiXAbWs0NesYuGlusim34GN7xaJGkQ=

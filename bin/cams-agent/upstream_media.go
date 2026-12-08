@@ -23,6 +23,7 @@ import (
 
 	"github.com/ontavu/cams-agent/errkind"
 	"github.com/ontavu/cams-agent/mediabus"
+	"github.com/ontavu/cams-agent/upagent"
 	"github.com/ontavu/cams-api/pb"
 	"github.com/ontavu/cams-api/wire"
 	"github.com/ontavu/cams-go-utils/utils"
@@ -63,6 +64,7 @@ type grpcMediaSink struct {
 	userID   string
 	camID    string
 	endpoint string
+	dial     upagent.Dialer
 
 	// The stream in progress, if any. A session description opens one and
 	// replaces whatever was there.
@@ -73,8 +75,9 @@ type grpcMediaSink struct {
 }
 
 // NewGrpcMediaSink binds the media endpoint at bindURL. Nothing is dialled
-// towards the hub yet: a gRPC stream is opened when a camera announces one.
-func NewGrpcMediaSink(userID, camID, endpoint, bindURL string) (*grpcMediaSink, error) {
+// towards the hub yet: a gRPC stream is opened, with dial, when a camera
+// announces one.
+func NewGrpcMediaSink(userID, camID, endpoint string, dial upagent.Dialer, bindURL string) (*grpcMediaSink, error) {
 	puller, err := mediabus.ListenPull("cam "+camID, bindURL)
 	if err != nil {
 		return nil, err
@@ -84,6 +87,7 @@ func NewGrpcMediaSink(userID, camID, endpoint, bindURL string) (*grpcMediaSink, 
 		userID:   userID,
 		camID:    camID,
 		endpoint: endpoint,
+		dial:     dial,
 	}, nil
 }
 
@@ -144,7 +148,7 @@ func (sink *grpcMediaSink) onFrame(ctx context.Context, f mediabus.Frame) error 
 }
 
 func (sink *grpcMediaSink) openStream(ctx context.Context) error {
-	cnx, err := utils.DialInsecure(ctx, sink.endpoint, wire.DialOptions()...)
+	cnx, err := sink.dial(ctx, sink.endpoint)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}

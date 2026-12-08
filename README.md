@@ -32,8 +32,10 @@ protoc, because the gRPC bindings come from cams-api.
 
 ```shell
 docker build -t cams-agent:local .
-docker run --rm --network host -e CAMS_ONVIF_PASSWORD=... cams-agent:local \
-    cams-agent --user <user> --control <hub>:6000 --media <hub>:6001
+docker run --rm --network host -e CAMS_ONVIF_PASSWORD=... \
+    -v /etc/cams/agent:/etc/cams/agent:ro cams-agent:local \
+    cams-agent --control <hub>:6000 --tls-ca /etc/cams/agent/ca.pem \
+    --tls-cert /etc/cams/agent/agent.pem --tls-key /etc/cams/agent/agent.key
 ```
 
 `--build-context cams-api=../cams-api` builds it against a cams-api checkout rather than
@@ -54,16 +56,17 @@ traffic.
 ## Running it
 
 ```shell
-cams-agent                              # the hub on 127.0.0.1 by default
-cams-cli hub play <user> <camera>       # ask the hub for one stream
+cams-agent --tls-cert agent.pem --tls-key agent.key     # the hub on 127.0.0.1 by default
+cams-cli hub play <user> <camera>       # ask the hub for one stream, with a token
 cams-cli cam play <host[:port]>         # record a camera, with no hub
 ```
 
-`<user>` is the agent's configured user, `plop` by default. `<camera>` is the identifier
+`<user>` is the agent's account: the DNS name of its certificate, as
+[the link to the hub](#the-link-to-the-hub) says. `<camera>` is the identifier
 the camera is registered under, which `cams-agent` logs as the `key` of each device it
 adds, beside its `endpoint`; the `uuid` of a [configured camera](#configuration) sets it.
-`hub play` reaches the hub at `127.0.0.1:6000` unless
-`--control` names another. The hub reaches an agent only through the control stream the
+`hub play` reaches the hub at `127.0.0.1:6001`, the
+operator's port, unless `--control` names another. The hub reaches an agent only through the control stream the
 agent opened, so `hub play` fails until that stream is up.
 
 `cam play` finds the camera at `<host[:port]>` by WS-Discovery, on every interface or on
@@ -72,17 +75,45 @@ The address is compared exactly with the one the camera advertises, which `cams-
 logs as the `endpoint`: usually the bare host, with a port only when the camera advertises
 one. It needs `CAMS_ONVIF_PASSWORD`, and takes `CAMS_ONVIF_USER`, `admin` by default.
 
-**Nothing on the link to the hub is encrypted or authenticated yet.** Both endpoints are
-dialled in cleartext gRPC, and `user` is a name the agent asserts and the hub believes:
-whoever can reach the hub can register and upload under any account, and whoever is on the
-path sees the camera list and every packet. Keep the hub on this host, or on a network you
-trust, until [authentication](https://github.com/ontavu/cams/blob/main/TODO.md#1-authentication-and-authorization)
-is built.
-
-The flags of `cams-agent`: `--config`, `--user`, `--control`, `--media`, `--speed`.
+The flags of `cams-agent`: `--config`, `--user`, `--control`, `--media`, `--speed`, and
+those of [the link to the hub](#the-link-to-the-hub): `--tls-ca`, `--tls-cert`,
+`--tls-key`, `--tls-server-name` and `--insecure`.
 `--speed` shortens the registration loop from five seconds to one, and the check loop --
 every camera pinged, and a count logged -- from ten seconds to one. The first discovery
 runs at start-up either way, and the rescan interval is unaffected.
+
+### The link to the hub
+
+The hub is reached through the proxy in front of it, over TLS 1.3, which has one port per
+kind of caller: `:6000` for the agents, `:6001` for an operator. The proxy routes each call
+by its service, so the agent dials one address for its registrations, its control stream
+and its uploads, and `--media` is only for a hub without a proxy. Each of the two commands
+proves who it is in its own way.
+
+* **`cams-agent` presents a certificate**, `--tls-cert` and `--tls-key`, and refuses to
+  start without one. Its one DNS name is the account the cameras are registered under: the
+  proxy writes it into every call, over whatever the agent says, and the hub refuses a
+  registration that names another. So `--user` can only repeat it, and a different one
+  stops the agent at start-up. The certificate comes from whoever runs the hub; cams's
+  sandbox mints one.
+* **`cams-cli hub play` sends an access token**, the operator's, read from `--token-file`
+  or else from `CAMS_HUB_TOKEN`, and never from a flag's value: a token on a command line
+  is visible in `ps`. Without one the proxy answers `UNAUTHENTICATED`, and with a token
+  whose roles do not allow it, `PERMISSION_DENIED`; `cams-cli` says which.
+* **`--tls-ca`** is the authority the hub's certificate must chain to, the system's when
+  it is not given, and **`--tls-server-name`** the name it must carry when that is not the
+  endpoint's host. Every TLS setting is a path, so that no key travels through a flag.
+
+**`--insecure`** is the other way, and the only one: cleartext, no certificate, no token,
+for a hub with no proxy in front of it, such as cams-hub's processes run on their own. The
+account is then whatever `--user` or the configuration says, `plop` by default, and
+whoever can reach the hub can claim any; keep such a hub on this host. Its two planes are
+then two processes: the agent uploads to `127.0.0.1:6001` unless `--media` says otherwise,
+refuses one address for both, and `hub play` asks the control plane, `127.0.0.1:6000`. Both commands
+refuse `--insecure` beside a TLS setting, and `cams-cli` beside a token.
+
+What the hub decides about *which* camera a caller may reach is not built yet: see
+[cams's TODO.md](https://github.com/ontavu/cams/blob/main/TODO.md#1-authentication-and-authorization).
 
 ### The capture archive
 
@@ -106,17 +137,21 @@ The file is JSON, and every field it omits keeps its default:
 
 ```json
 {
-  "user": "sandbox",
+  "tls": { "ca": "/etc/cams/agent/ca.pem",
+           "cert": "/etc/cams/agent/agent.pem", "key": "/etc/cams/agent/agent.key" },
   "discover": ["!lo", "!docker.*", "!veth.*", "!br-.*", "en.*", "eth.*"],
   "control": { "address": "hub.example:6000" },
-  "media":   { "address": "hub.example:6001" },
   "cameras": [ { "address": "192.168.1.64" } ]
 }
 ```
 
 | Field | Default | What it is |
 |---|---|---|
-| `user` | `plop` | The account the cameras are registered under; `--user` overrides it. |
+| `user` | the certificate's | The account the cameras are registered under; `--user` overrides it. Over TLS it can only repeat the certificate's DNS name; under `--insecure` it defaults to `plop`. |
+| `tls.ca` | the system's | The authority the hub's certificate must chain to; `--tls-ca` overrides it. |
+| `tls.cert` | none | The agent's certificate, in PEM; `--tls-cert` overrides it. Required unless `--insecure`. |
+| `tls.key` | none | Its private key, in PEM; `--tls-key` overrides it. |
+| `tls.server_name` | the endpoints' host | The name the hub's certificate must carry; `--tls-server-name` overrides it. |
 | `camera_user` | `admin` | The cameras' ONVIF user; `CAMS_ONVIF_USER` overrides it. |
 | `camera_password` | none | Their ONVIF password; `CAMS_ONVIF_PASSWORD` overrides it, and is the better place for it. |
 | `discover` | `["!lo", "!docker.*", ".*"]` | The interfaces discovery probes; see below. |
@@ -126,9 +161,9 @@ The file is JSON, and every field it omits keeps its default:
 | `check_period` | `10` | Seconds between two checks: every camera pinged, and a count logged. |
 | `register_period` | `5` | Seconds between two registrations with the hub. |
 | `grace_generations` | `0` | Rescans a discovered camera may miss before it is forgotten; `0` forgets none. |
-| `control.address` | `127.0.0.1:6000` | The hub's control endpoint; `--control` overrides it. |
+| `control.address` | `127.0.0.1:6000` | The hub's endpoint for agents; `--control` overrides it. Through the proxy, the uploads go there too. |
 | `control.timeout` | `30` | Seconds one registration may take. |
-| `media.address` | `127.0.0.1:6001` | The hub's media endpoint; `--media` overrides it, and it must differ from `control.address`, or the agent refuses to start. It has no timeout: an upload lasts as long as the camera plays. |
+| `media.address` | `control.address`; `127.0.0.1:6001` with `--insecure` | The hub's endpoint for the uploads; `--media` overrides it. Under `--insecure` it must differ from `control.address`, or the agent refuses to start. It has no timeout: an upload lasts as long as the camera plays. |
 
 `discover` selects among the interfaces the system reports. Each pattern is a regular
 expression that has to match the whole name, and a leading `!` excludes. The first

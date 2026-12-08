@@ -1,8 +1,10 @@
 # The image of the LAN side: cams-agent and cams-cli, and nothing else.
 #
 #   docker build -t cams-agent:local .
-#   docker run --rm --network host -e CAMS_ONVIF_PASSWORD=... cams-agent:local \
-#       cams-agent --user <user> --control <hub>:6000 --media <hub>:6001
+#   docker run --rm --network host -e CAMS_ONVIF_PASSWORD=... \
+#       -v /etc/cams/agent:/etc/cams/agent:ro cams-agent:local \
+#       cams-agent --control <hub>:6000 --tls-ca /etc/cams/agent/ca.pem \
+#       --tls-cert /etc/cams/agent/agent.pem --tls-key /etc/cams/agent/agent.key
 #
 # It needs the host's network namespace to work at all. Discovery is
 # WS-Discovery, sent per interface over multicast, and the agent enumerates the

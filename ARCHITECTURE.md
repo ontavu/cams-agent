@@ -30,17 +30,28 @@ On the LAN, to the cameras:
   nothing above `camagent/stream.go` knows which one was used.
 
 Toward the hub, [gRPC] on the contract of [cams-api]'s `hub.proto`, every call dialled by
-the agent:
+the agent, over TLS 1.3 with its certificate, to the proxy in front of the hub. The
+certificate's one DNS name is the account the cameras are registered under, which the
+proxy writes into every call; [the link to the hub](README.md#the-link-to-the-hub) says
+how it is configured, and the one dial both upstreams share is `bin/cams-agent/dial.go`.
 
 | Call | Endpoint | What it carries |
 |---|---|---|
-| `Registrar.Register`, unary | `control`, :6000 | one call per camera: its identifier and what it emits, again every `register_period` |
-| `Controller.Control`, a stream the agent opens | `control`, :6000 | `PLAY` and `STOP`, pushed down by the hub |
-| `Uploader.MediaUpload`, a client stream | `media`, :6001 | one call per stream being uploaded: the SDP, then the raw RTP and RTCP packets |
+| `Registrar.Register`, unary | `control` | one call per camera: its identifier and what it emits, again every `register_period` |
+| `Controller.Control`, a stream the agent opens | `control` | `PLAY` and `STOP`, pushed down by the hub |
+| `Uploader.MediaUpload`, a client stream | `media` | one call per stream being uploaded: the SDP, then the raw RTP and RTCP packets |
 
-The two endpoints are the `control` and `media` of the configuration, and are not
-interchangeable: a server that does not implement `Uploader` answers `MediaUpload` with
-`Unimplemented`, which is why the agent refuses to start with the same address for both.
+The two endpoints are the `control` and `media` of the configuration, and through the
+proxy they are one address, the agents' port, `:6000`: the proxy routes each call by its
+service, `Uploader` to the data plane and the rest to the control plane. A hub without a
+proxy, which `--insecure` is for, serves them from two processes, `:6000` and `:6001`, and
+there they are not interchangeable -- the control plane answers `MediaUpload` with
+`Unimplemented` -- which is why the agent then refuses one address for both.
+
+**One dial, never one connection.** The control stream holds a connection of its own, and
+so does each upload. Every stream on an HTTP/2 connection shares its flow-control window,
+so uploads held back by the hub's back pressure would freeze the control stream if they
+shared its connection.
 
 ## Which stream of a camera it takes
 

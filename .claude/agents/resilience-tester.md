@@ -154,8 +154,8 @@ it lists is a `*_test.go`.
   may treat that as success.
 * Dropping media instead of blocking when the reader is slow: that is the policy, so long
   as the drops are counted and reported.
-* Everything the tool refuses to do for lack of authentication. Nothing authenticates yet;
-  `TODO.md` in the cams repository lists it.
+* Everything the tool refuses to do for lack of a certificate or a token: that refusal is
+  the design, and `--insecure` is how a test does without them.
 
 ## How to report
 

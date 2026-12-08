@@ -91,8 +91,15 @@ func TestConfig_ProjectsOntoUpstreamAgent(t *testing.T) {
 		UpstreamMedia: MediaConfig{Address: "media.example:6001"},
 	}
 
-	got := cfg.upstream()
+	dial, err := newDialer(TLSConfig{}, true)
+	if err != nil {
+		t.Fatalf("newDialer: %v", err)
+	}
+	got := cfg.upstream(dial)
 
+	if got.Dial == nil {
+		t.Fatal("the dialer did not come through")
+	}
 	if got.User != "someone" {
 		t.Fatalf("user came through as %q", got.User)
 	}
@@ -109,7 +116,7 @@ func TestConfig_ProjectsOntoUpstreamAgent(t *testing.T) {
 // here, because zero is what the agent reads as "use your default".
 func TestConfig_UpstreamLeavesZeroAlone(t *testing.T) {
 	cfg := AgentConfig{}
-	got := cfg.upstream()
+	got := cfg.upstream(nil)
 	if got.RegisterPeriod != 0 {
 		t.Fatalf("an unset period was mapped to %v, want zero", got.RegisterPeriod)
 	}

@@ -120,22 +120,27 @@ func TestConfig_Override(t *testing.T) {
 	})
 }
 
-// The two upstreams are different endpoints, and the defaults used to name the
-// same one -- which sent every media upload to the control endpoint, whose
-// MediaUpload answers Unimplemented. Nothing else in this file
-// covers DefaultConfig, because every other case loads an explicit fixture,
-// which is how that survived.
-func TestConfig_DefaultsSeparateControlFromMedia(t *testing.T) {
-	cfg := DefaultConfig()
+// Through the proxy the uploads go to the control address, which routes them.
+// Without it -- under --insecure -- the defaults used to name one endpoint for
+// both, which sent every upload to the control plane, whose MediaUpload answers
+// Unimplemented; they must name two.
+func TestLoadConfig_TheMediaDefaultsFollowTheProxy(t *testing.T) {
+	cfg, err := loadConfig(agentFlags{insecure: true})
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.UpstreamControl.Address != DefaultControlAddr || cfg.UpstreamMedia.Address != DefaultInsecureMediaAddr {
+		t.Fatalf("under --insecure: control %q and media %q, want %q and %q",
+			cfg.UpstreamControl.Address, cfg.UpstreamMedia.Address, DefaultControlAddr, DefaultInsecureMediaAddr)
+	}
 
-	if cfg.UpstreamControl.Address != DefaultControlAddr {
-		t.Fatal("control", cfg.UpstreamControl.Address, "want", DefaultControlAddr)
+	p := newAgentPKI(t)
+	cfg, err = loadConfig(agentFlags{control: "hub.example:6000", tls: p.agentFiles(t, "sandbox")})
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
 	}
-	if cfg.UpstreamMedia.Address != DefaultMediaAddr {
-		t.Fatal("media", cfg.UpstreamMedia.Address, "want", DefaultMediaAddr)
-	}
-	if cfg.UpstreamMedia.Address == cfg.UpstreamControl.Address {
-		t.Fatal("the media upload points at the control plane, which refuses it")
+	if cfg.UpstreamMedia.Address != "hub.example:6000" {
+		t.Fatalf("over TLS: media %q, want the control address", cfg.UpstreamMedia.Address)
 	}
 }
 
@@ -152,7 +157,7 @@ func TestLoadConfig_PrecedenceIsDefaultsFileEnvFlags(t *testing.T) {
 	t.Setenv(EnvCamUser, "from-env")
 	t.Setenv(EnvCamPassword, "from-env")
 
-	cfg, err := loadConfig(path, "from-flag", "127.0.0.1:8000", "")
+	cfg, err := loadConfig(agentFlags{config: path, user: "from-flag", control: "127.0.0.1:8000", insecure: true})
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
@@ -188,7 +193,7 @@ func TestLoadConfig_TheEnvironmentOnlySpeaksWhenItIsSet(t *testing.T) {
 	t.Setenv(EnvCamUser, "")
 	t.Setenv(EnvCamPassword, "")
 
-	cfg, err := loadConfig(path, "", "", "")
+	cfg, err := loadConfig(agentFlags{config: path, insecure: true})
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
@@ -198,17 +203,23 @@ func TestLoadConfig_TheEnvironmentOnlySpeaksWhenItIsSet(t *testing.T) {
 	}
 }
 
-// The two upstreams are two endpoints. The control endpoint answers
-// MediaUpload with Unimplemented, so an agent pointed at one address
-// for both uploads nothing and reports nothing about why -- which is a failure
-// worth refusing at start-up rather than diagnosing from a silent camera.
+// Without a proxy the two upstreams are two processes. The control plane answers
+// MediaUpload with Unimplemented, so an agent pointed at one address for both
+// uploads nothing and reports nothing about why -- which is a failure worth
+// refusing at start-up rather than diagnosing from a silent camera. Through the
+// proxy, one address is the norm.
 func TestLoadConfig_RefusesOneAddressForBothUpstreams(t *testing.T) {
-	if _, err := loadConfig("", "", "127.0.0.1:6000", "127.0.0.1:6000"); err == nil {
-		t.Fatal("one address for control and media was accepted")
+	if _, err := loadConfig(agentFlags{control: "127.0.0.1:6000", media: "127.0.0.1:6000", insecure: true}); err == nil {
+		t.Fatal("one address for control and media was accepted under --insecure")
+	}
+	p := newAgentPKI(t)
+	if _, err := loadConfig(agentFlags{control: "127.0.0.1:6000", media: "127.0.0.1:6000",
+		tls: p.agentFiles(t, "sandbox")}); err != nil {
+		t.Fatalf("one address through the proxy was refused: %v", err)
 	}
 
 	// And the defaults are not that mistake.
-	if _, err := loadConfig("", "", "", ""); err != nil {
+	if _, err := loadConfig(agentFlags{insecure: true}); err != nil {
 		t.Fatalf("the defaults are refused: %v", err)
 	}
 }
@@ -216,7 +227,7 @@ func TestLoadConfig_RefusesOneAddressForBothUpstreams(t *testing.T) {
 // A path that is not there is a failure to start, not a silent fall back to the
 // defaults: somebody who passed --config meant the file to be read.
 func TestLoadConfig_RefusesAMissingFile(t *testing.T) {
-	if _, err := loadConfig(filepath.Join(t.TempDir(), "absent.json"), "", "", ""); err == nil {
+	if _, err := loadConfig(agentFlags{config: filepath.Join(t.TempDir(), "absent.json"), insecure: true}); err == nil {
 		t.Fatal("a missing configuration file was accepted")
 	}
 }

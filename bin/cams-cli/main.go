@@ -25,9 +25,14 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// defaultControlAddr is the hub's control endpoint when --control is not
-// given: the same default as cams-agent's, a hub on this machine.
-const defaultControlAddr = "127.0.0.1:6000"
+// The hub's endpoint for an operator when --control is not given, on this
+// machine: the operator's port of the proxy in front of the hub, which serves
+// Viewer and nothing else. Under --insecure the hub has no proxy, and Viewer is
+// served by the control plane itself, on the port the agents use.
+const (
+	defaultControlAddr         = "127.0.0.1:6001"
+	defaultInsecureControlAddr = "127.0.0.1:6000"
+)
 
 func main() {
 	ctx, cancel := signal.NotifyContext(
@@ -45,20 +50,31 @@ func main() {
 		Short: "Commands targeting the hub",
 	}
 
-	var hubControl string
+	var hub hubFlags
 	cmdHubPlay := &cobra.Command{
 		Use:   "play <user> <camera>",
 		Short: "Ask the hub to have an agent upload a camera's stream",
 		Long: "Ask the hub, through its Viewer service, to have the agent of <user> upload the " +
 			"stream of <camera>: the identifier the camera is registered under, which " +
-			"cams-agent logs as the key of each device it adds. Nothing is downloaded here.",
+			"cams-agent logs as the key of each device it adds. Nothing is downloaded here.\n\n" +
+			"The hub is reached over TLS, and the operator's access token is sent with the call: " +
+			"from --token-file, else from " + envHubToken + ".",
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return hubPlay(ctx, hubControl, args[0], args[1])
+			return hubPlay(ctx, hub, args[0], args[1])
 		},
 	}
-	cmdHubPlay.Flags().StringVar(&hubControl, "control", defaultControlAddr,
-		"the hub's control endpoint, host:port")
+	cmdHubPlay.Flags().StringVar(&hub.control, "control", "",
+		"the hub's endpoint for an operator, host:port (default "+defaultControlAddr+
+			"; "+defaultInsecureControlAddr+" with --insecure, where the hub has no proxy)")
+	cmdHubPlay.Flags().StringVar(&hub.tlsCA, "tls-ca", "",
+		"PEM file of the authority the hub's certificate must chain to; the system's when empty")
+	cmdHubPlay.Flags().StringVar(&hub.tlsServerName, "tls-server-name", "",
+		"the name the hub's certificate must carry, when it is not the endpoint's host")
+	cmdHubPlay.Flags().StringVar(&hub.tokenFile, "token-file", "",
+		"file holding the access token; "+envHubToken+" when not given")
+	cmdHubPlay.Flags().BoolVar(&hub.insecure, "insecure", false,
+		"dial the hub in cleartext, with no token: only for a hub with no proxy in front of it")
 
 	cmdCam := &cobra.Command{
 		Use:   "cam",

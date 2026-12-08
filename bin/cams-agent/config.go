@@ -34,15 +34,22 @@ const (
 	DefaultCheckPeriod     = 10
 	DefaultUpstreamTimeout = 30
 
-	// The hub has two endpoints, and an agent talks to both.
+	// DefaultControlAddr is where the agent reaches the hub: the agents' port of
+	// the proxy in front of it, which routes each call by its service --
+	// Registrar and Controller to the control plane, Uploader to the data
+	// plane. So over TLS the media endpoint is the same address unless the
+	// configuration names another.
 	//
-	// DefaultControlAddr serves Registrar and Controller: the registrations and
-	// the Play/Stop commands. DefaultMediaAddr serves Uploader, which carries the
-	// RTP upload. They are not interchangeable: the control endpoint answers
-	// MediaUpload with Unimplemented, so pointing the media upload at it uploads
-	// nothing at all.
-	DefaultControlAddr = "127.0.0.1:6000"
-	DefaultMediaAddr   = "127.0.0.1:6001"
+	// DefaultInsecureMediaAddr is the media endpoint under --insecure, where the
+	// hub has no proxy and the two planes are two processes on two ports. They
+	// are not interchangeable there: the control plane answers MediaUpload with
+	// Unimplemented, so pointing the upload at it uploads nothing at all.
+	DefaultControlAddr       = "127.0.0.1:6000"
+	DefaultInsecureMediaAddr = "127.0.0.1:6001"
+
+	// InsecureUser is the account of an agent dialling in cleartext that names
+	// none. Over TLS there is no default: the account is the certificate's.
+	InsecureUser = "plop"
 )
 
 // UpstreamConfig is the hub's control endpoint. Timeout, in seconds, bounds
@@ -59,6 +66,8 @@ type UpstreamConfig struct {
 // UpstreamConfig, so "media.timeout" was accepted and read by nothing; a file
 // that still carries it loads, and the field is ignored as before.
 type MediaConfig struct {
+	// Address is empty unless configured: loadConfig puts the control address
+	// there, or DefaultInsecureMediaAddr under --insecure.
 	Address string `json:"address"`
 }
 
@@ -71,8 +80,32 @@ type CameraConfig struct {
 	Password string `json:"password,omitempty"`
 }
 
+// TLSConfig is how the agent proves who it is to the hub, and checks who the hub
+// is. One for both upstreams, which are two ports of one proxy. Each field is a
+// path, so that a key never travels through a flag or a configuration file.
+type TLSConfig struct {
+	// CA is the authority the hub's certificate must chain to. Empty means the
+	// system's pool, which is what a hub with a public certificate needs.
+	CA string `json:"ca"`
+
+	// Cert and Key are the agent's certificate and its key. The certificate
+	// carries the account the agent registers its cameras under, as its one DNS
+	// name, and the hub knows the agent by nothing else.
+	Cert string `json:"cert"`
+	Key  string `json:"key"`
+
+	// ServerName is the name the hub's certificate must carry, when it is not the
+	// host of the endpoints.
+	ServerName string `json:"server_name"`
+}
+
 type AgentConfig struct {
+	// User is the account the cameras are registered under. Over TLS it is the
+	// certificate's, and a different one is refused; it is only ever chosen
+	// freely over --insecure, where it defaults to InsecureUser.
 	User string `json:"user"`
+
+	TLS TLSConfig `json:"tls"`
 
 	// CameraUser and CameraPassword are the ONVIF credentials of the local
 	// devices. They used to be package-level variables in globals.go.
@@ -97,14 +130,12 @@ type AgentConfig struct {
 
 func DefaultConfig() AgentConfig {
 	return AgentConfig{
-		User:             "plop",
 		CameraUser:       "admin",
 		DiscoverPatterns: []string{"!lo", "!docker.*", ".*"},
 		ScanPeriod:       DefaultScanPeriod,
 		CheckPeriod:      DefaultCheckPeriod,
 		RegisterPeriod:   DefaultRegisterPeriod,
 		UpstreamControl:  UpstreamConfig{Address: DefaultControlAddr, Timeout: DefaultUpstreamTimeout},
-		UpstreamMedia:    MediaConfig{Address: DefaultMediaAddr},
 	}
 }
 
@@ -193,10 +224,11 @@ func (cfg *AgentConfig) lan() lanagent.Config {
 }
 
 // upstream projects the configuration onto what the upstream agent needs.
-func (cfg *AgentConfig) upstream() upagent.Config {
+func (cfg *AgentConfig) upstream(dial upagent.Dialer) upagent.Config {
 	return upagent.Config{
 		User:           cfg.User,
 		ControlAddress: cfg.UpstreamControl.Address,
+		Dial:           dial,
 		RegisterPeriod: time.Duration(cfg.RegisterPeriod) * time.Second,
 		RequestTimeout: time.Duration(cfg.UpstreamControl.Timeout) * time.Second,
 	}
