@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +33,15 @@ import (
 	"github.com/ontavu/cams-agent/camctrl"
 	"github.com/ontavu/cams-go-utils/utils"
 	"github.com/rs/zerolog"
+)
+
+// The camera's account in every test below. A password with characters that
+// need escaping, searched for raw, escaped, and by a run of it that no escaping
+// changes -- so that no encoding of it slips through.
+const (
+	camUser     = "admin"
+	camPassword = "s3cr3t/p@ss:w%rd"
+	camCore     = "s3cr3t"
 )
 
 // lockedBuffer is a log sink the agent's goroutines and the test can share.
@@ -70,33 +80,43 @@ func captureLogs(t *testing.T) *lockedBuffer {
 	return logs
 }
 
-// fakeRTSPCamera answers OPTIONS and DESCRIBE as a camera would, refuses every
-// SETUP, and reports each method it was asked. A refused SETUP ends the attempt
-// right after the description has been read, which is all a test of what the
-// agent does with a description needs.
-func fakeRTSPCamera(t *testing.T) (addr string, methods <-chan string) {
+// waitForLog waits, within a bound, until the log holds want.
+func waitForLog(t *testing.T, logs *lockedBuffer, want string) {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(logs.String(), want) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%q never logged; the log so far:\n%s", want, logs)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// fakeRTSP is an RTSP server on loopback that answers every request with what
+// answer returns, and records what it was asked.
+type fakeRTSP struct {
+	addr     string
+	accepted atomic.Int32 // connections opened to it
+
+	mu      sync.Mutex
+	methods []string
+	auths   []string // every Authorization header it was sent
+}
+
+func newFakeRTSP(t *testing.T, answer func(f *fakeRTSP, req *base.Request) base.Response) *fakeRTSP {
 	t.Helper()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	seen := make(chan string, 64)
+	f := &fakeRTSP{addr: ln.Addr().String()}
 	var wg sync.WaitGroup
 	t.Cleanup(func() {
 		ln.Close()
 		wg.Wait()
 	})
-
-	sdp := []byte("v=0\r\n" +
-		"o=- 0 0 IN IP4 127.0.0.1\r\n" +
-		"s=fake\r\n" +
-		"c=IN IP4 0.0.0.0\r\n" +
-		"t=0 0\r\n" +
-		"m=video 0 RTP/AVP 96\r\n" +
-		"a=rtpmap:96 H264/90000\r\n" +
-		"a=fmtp:96 packetization-mode=1\r\n" +
-		"a=control:trackID=0\r\n")
 
 	serve := func(conn net.Conn) {
 		defer conn.Close()
@@ -107,24 +127,16 @@ func fakeRTSPCamera(t *testing.T) (addr string, methods <-chan string) {
 			if err := req.Unmarshal(br); err != nil {
 				return
 			}
-			select {
-			case seen <- string(req.Method):
-			default:
-			}
+			f.mu.Lock()
+			f.methods = append(f.methods, string(req.Method))
+			f.auths = append(f.auths, req.Header["Authorization"]...)
+			f.mu.Unlock()
 
-			res := base.Response{
-				StatusCode: base.StatusOK,
-				Header:     base.Header{"CSeq": req.Header["CSeq"]},
+			res := answer(f, &req)
+			if res.Header == nil {
+				res.Header = base.Header{}
 			}
-			switch req.Method {
-			case base.Options:
-				res.Header["Public"] = base.HeaderValue{"DESCRIBE, SETUP, PLAY, TEARDOWN"}
-			case base.Describe:
-				res.Header["Content-Type"] = base.HeaderValue{"application/sdp"}
-				res.Body = sdp
-			case base.Setup:
-				res.StatusCode = base.StatusUnsupportedTransport
-			}
+			res.Header["CSeq"] = req.Header["CSeq"]
 			raw, err := res.Marshal()
 			if err != nil {
 				t.Errorf("marshal: %v", err)
@@ -144,6 +156,7 @@ func fakeRTSPCamera(t *testing.T) (addr string, methods <-chan string) {
 			if err != nil {
 				return
 			}
+			f.accepted.Add(1)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -152,32 +165,68 @@ func fakeRTSPCamera(t *testing.T) (addr string, methods <-chan string) {
 		}
 	}()
 
-	return ln.Addr().String(), seen
+	return f
 }
 
-// TestStream_CredentialsNeverReachTheLog pins a leak: the camera's password,
-// which the agent puts in the stream URL's userinfo because that is where
-// gortsplib reads it, came back out in the log. gortsplib copies the userinfo
-// into every URL it derives from that one -- the description's BaseURL among
-// them -- and the agent logged BaseURL whole, at trace, which is the level the
-// binary runs at.
-//
-// A password with characters that need escaping, searched for raw, escaped, and
-// by a run of it that no escaping changes -- so that no encoding of it slips
-// through.
-func TestStream_CredentialsNeverReachTheLog(t *testing.T) {
-	logs := captureLogs(t)
-	addr, methods := fakeRTSPCamera(t)
+func (f *fakeRTSP) seen() (methods, auths []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.methods...), append([]string(nil), f.auths...)
+}
 
-	const user, password, core = "admin", "s3cr3t/p@ss:w%rd", "s3cr3t"
-	escaped := url.UserPassword(user, password).String()
+// describing answers as a camera would: OPTIONS and DESCRIBE, and a refusal of
+// every SETUP, which ends the attempt right after the description has been
+// read -- all a test of what the agent does with a description needs.
+func describing(_ *fakeRTSP, req *base.Request) base.Response {
+	switch req.Method {
+	case base.Options:
+		return base.Response{StatusCode: base.StatusOK, Header: base.Header{
+			"Public": base.HeaderValue{"DESCRIBE, SETUP, PLAY, TEARDOWN"},
+		}}
+	case base.Describe:
+		return base.Response{
+			StatusCode: base.StatusOK,
+			Header:     base.Header{"Content-Type": base.HeaderValue{"application/sdp"}},
+			Body: []byte("v=0\r\n" +
+				"o=- 0 0 IN IP4 127.0.0.1\r\n" +
+				"s=fake\r\n" +
+				"c=IN IP4 0.0.0.0\r\n" +
+				"t=0 0\r\n" +
+				"m=video 0 RTP/AVP 96\r\n" +
+				"a=rtpmap:96 H264/90000\r\n" +
+				"a=fmtp:96 packetization-mode=1\r\n" +
+				"a=control:trackID=0\r\n"),
+		}
+	default:
+		return base.Response{StatusCode: base.StatusUnsupportedTransport}
+	}
+}
+
+// redirectingTo answers DESCRIBE with a redirection to target, as a camera --
+// or whoever answers in its place -- is free to.
+func redirectingTo(target func() string) func(*fakeRTSP, *base.Request) base.Response {
+	return func(f *fakeRTSP, req *base.Request) base.Response {
+		if req.Method == base.Describe {
+			return base.Response{StatusCode: base.StatusFound, Header: base.Header{
+				"Location": base.HeaderValue{target()},
+			}}
+		}
+		return describing(f, req)
+	}
+}
+
+// playWithCredentials runs one camera agent, configured with the camera's
+// account, against the stream URI uri, and asks it to PLAY. It makes a single
+// attempt: the agent is built with NoRetry.
+func playWithCredentials(t *testing.T, uri string) {
+	t.Helper()
 
 	id := fmt.Sprintf("cam-%s-%d", t.Name(), time.Now().UnixNano())
 	busURL := "inproc://cams/test/" + id
-	appliance := &fakeAppliance{uuid: id, uri: "rtsp://" + addr + "/stream"}
+	appliance := &fakeAppliance{uuid: id, uri: uri}
 
 	agent, err := camagent.New(appliance, busURL, mediaEndpoint(t),
-		camagent.NoRetry(), camagent.WithCredentials(user, password))
+		camagent.NoRetry(), camagent.WithCredentials(camUser, camPassword))
 	if err != nil {
 		t.Fatalf("camagent.New: %v", err)
 	}
@@ -201,25 +250,115 @@ func TestStream_CredentialsNeverReachTheLog(t *testing.T) {
 	if err := ctl.Play(); err != nil {
 		t.Fatalf("Play: %v", err)
 	}
+}
 
-	// SETUP comes after the description has been read and logged, so once the
-	// camera has seen one, every line this test is about has been written.
-	deadline := time.After(10 * time.Second)
-	for setup := false; !setup; {
-		select {
-		case m := <-methods:
-			setup = m == string(base.Setup)
-		case <-deadline:
-			t.Fatalf("the camera was never asked for a SETUP; the log so far:\n%s", logs)
+// assertNoCredentials fails the test if s carries the camera's password in any
+// encoding.
+func assertNoCredentials(t *testing.T, where, s string) {
+	t.Helper()
+
+	for _, secret := range []string{camPassword, url.UserPassword(camUser, camPassword).String(), camCore} {
+		if strings.Contains(s, secret) {
+			t.Errorf("%s carries the camera's credentials (%q):\n%s", where, secret, s)
 		}
 	}
+}
+
+// TestStream_CredentialsNeverReachTheLog pins a leak: the camera's password,
+// which the agent puts in the stream URL's userinfo because that is where
+// gortsplib reads it, came back out in the log. gortsplib copies the userinfo
+// into every URL it derives from that one -- the description's BaseURL among
+// them -- and the agent logged BaseURL whole, at trace, which is the level the
+// binary runs at.
+func TestStream_CredentialsNeverReachTheLog(t *testing.T) {
+	logs := captureLogs(t)
+	camera := newFakeRTSP(t, describing)
+
+	playWithCredentials(t, "rtsp://"+camera.addr+"/stream")
+
+	// The attempt is over once it is reported aborted -- the camera refuses
+	// every SETUP -- so every line this test is about has been written.
+	waitForLog(t, logs, "cam stream aborted")
 	if !strings.Contains(logs.String(), "streams described") {
 		t.Fatalf("the description was never logged, so this test proves nothing; the log:\n%s", logs)
 	}
+	assertNoCredentials(t, "the log", logs.String())
+}
 
-	for _, secret := range []string{password, escaped, core} {
-		if strings.Contains(logs.String(), secret) {
-			t.Errorf("the log carries the camera's credentials (%q):\n%s", secret, logs)
+// TestStream_ARedirectElsewhereIsNotFollowed pins a leak of the camera's
+// credentials to a host of the camera's choosing.
+//
+// gortsplib follows a redirection in answer to DESCRIBE on its own: it copies
+// the URL's userinfo -- the camera's account -- onto the Location, points the
+// client at that host and starts again. The host it was sent to then answers
+// 401 with a Basic challenge, and is sent the password, in clear. So whoever
+// answers in the camera's place, or a camera that has been taken over, could
+// collect the account of every camera on the LAN that shares it.
+//
+// The other host must not even be connected to.
+func TestStream_ARedirectElsewhereIsNotFollowed(t *testing.T) {
+	logs := captureLogs(t)
+	elsewhere := newFakeRTSP(t, func(*fakeRTSP, *base.Request) base.Response {
+		return base.Response{StatusCode: base.StatusUnauthorized, Header: base.Header{
+			"WWW-Authenticate": base.HeaderValue{`Basic realm="anything"`},
+		}}
+	})
+	camera := newFakeRTSP(t, redirectingTo(func() string {
+		return "rtsp://" + elsewhere.addr + "/stream"
+	}))
+
+	playWithCredentials(t, "rtsp://"+camera.addr+"/stream")
+	waitForLog(t, logs, "cam stream aborted")
+
+	if methods, _ := camera.seen(); !contains(methods, string(base.Describe)) {
+		t.Fatalf("the camera was never asked for a description, so this test proves nothing: %v", methods)
+	}
+	methods, auths := elsewhere.seen()
+	if n := elsewhere.accepted.Load(); n != 0 {
+		t.Errorf("the agent followed the camera to another host: %d connection(s), asked %v, credentials sent %q",
+			n, methods, auths)
+	}
+	if !strings.Contains(logs.String(), "not followed") {
+		t.Errorf("the refusal does not say what was refused; the log:\n%s", logs)
+	}
+	assertNoCredentials(t, "the log", logs.String())
+}
+
+// TestStream_ARedirectLoopIsBounded pins the other half of the same behaviour:
+// gortsplib follows a redirection by calling itself, with no limit of its own,
+// so a camera that redirects to itself held the attempt -- one connection, one
+// more stack frame each -- for as long as it cared to.
+//
+// A redirection to the same address is still followed, since the credentials
+// stay with the device that asked for them. What matters here is that the
+// attempt ends, after a handful of connections and not thousands.
+func TestStream_ARedirectLoopIsBounded(t *testing.T) {
+	logs := captureLogs(t)
+	var camera *fakeRTSP
+	camera = newFakeRTSP(t, redirectingTo(func() string {
+		return "rtsp://" + camera.addr + "/again"
+	}))
+
+	playWithCredentials(t, "rtsp://"+camera.addr+"/stream")
+	waitForLog(t, logs, "cam stream aborted")
+
+	n := camera.accepted.Load()
+	if n < 2 {
+		t.Errorf("a redirection to the same address was not followed at all (%d connection)", n)
+	}
+	if n > 16 {
+		t.Errorf("the redirection loop ran %d connections before it was stopped", n)
+	}
+	if !strings.Contains(logs.String(), "keeps redirecting") {
+		t.Errorf("the attempt ended without saying why; the log:\n%s", logs)
+	}
+}
+
+func contains(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
 		}
 	}
+	return false
 }

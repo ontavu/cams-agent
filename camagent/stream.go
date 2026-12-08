@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,60 @@ const (
 // a stream that fails instantly from becoming a busy loop: a media bus with no
 // listener, or an unparseable stream URI, both return in microseconds.
 const retryPeriod = time.Second
+
+// maxRTSPDials bounds the connections one attempt may open to a camera: one to
+// start with, one more when the session falls back from UDP to TCP, and one per
+// redirection the camera answers DESCRIBE with. gortsplib follows a redirection
+// by recursing, with no limit of its own, so a camera that redirects to itself
+// would otherwise hold the attempt forever, one stack frame deeper each time.
+const maxRTSPDials = 8
+
+// pinnedDialer is the only way one RTSP client reaches the network, and it
+// reaches the one address it first dialled.
+//
+// gortsplib answers DESCRIBE's 301 to 305 by following the Location header,
+// copying the credentials of the URL it was given onto the new one, and has no
+// option to refuse. Whatever answers at the camera's address would thus choose
+// where the camera's password goes next, and the agent answers the 401 there
+// with it. The dial is the last point at which the client can still be stopped,
+// and it comes before a single byte is sent.
+//
+// The first dial is to the URL the ONVIF profile gave, because the client is
+// made with that URL's Scheme and Host and nothing dials before Describe. So
+// the address pinned is the one gortsplib itself derives from that URL, default
+// port included, rather than a second derivation of it here that could differ.
+// Another port on the same host is refused too: a camera has no need of it, and
+// it is not the address the agent was told to trust.
+type pinnedDialer struct {
+	dialer net.Dialer
+
+	mu    sync.Mutex
+	addr  string
+	dials int
+}
+
+// DialContext is gortsplib.Client.DialContext, through which every rtsp and
+// rtsps connection goes so long as DialTLSContext and Tunnel are left unset.
+func (d *pinnedDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	d.mu.Lock()
+	if d.addr == "" {
+		d.addr = address
+	}
+	pinned := d.addr
+	d.dials++
+	n := d.dials
+	d.mu.Unlock()
+
+	if address != pinned {
+		return nil, fmt.Errorf("rtsp redirection from %s to %s %w: not followed, a camera's credentials go to its own address alone",
+			pinned, address, errkind.ErrNotValid)
+	}
+	if n > maxRTSPDials {
+		return nil, fmt.Errorf("rtsp connection %d to %s in one attempt %w: more than %d, the camera keeps redirecting",
+			n, pinned, errkind.ErrNotValid, maxRTSPDials)
+	}
+	return d.dialer.DialContext(ctx, network, address)
+}
 
 func (cam *Agent) runStream(ctx context.Context) {
 	for ctx.Err() == nil {
@@ -164,9 +219,12 @@ func (cam *Agent) runStreamOnce(ctx context.Context) error {
 
 	// A client is single-use: following a redirection rewrites its Scheme and
 	// its Host, so reusing one would carry the target of the previous attempt.
+	// Its dialer is single-use for the same reason, and it is what keeps the
+	// credentials sourceUrl carries from following a redirection elsewhere.
 	client := &gortsplib.Client{
 		Scheme:        sourceUrl.Scheme,
 		Host:          sourceUrl.Host,
+		DialContext:   (&pinnedDialer{}).DialContext,
 		ReadTimeout:   rtspReadTimeout,
 		WriteTimeout:  rtspWriteTimeout,
 		AnyPortEnable: true,
