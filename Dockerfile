@@ -16,6 +16,27 @@ ARG GO_VERSION=1.27.1
 ARG UBUNTU_VERSION=26.04
 
 #----------------------------------------------------------------------------#
+# cams-api, empty: the agent is built against the release go.mod requires. A
+# checkout given as a build context of this name replaces it, and the agent is
+# built against that checkout instead, which is how a change of the contract is
+# tried before it is a release:
+#
+#   docker build --build-context cams-api=../cams-api -t cams-agent:api .
+#
+# Through a go.work made in the build stage, as AGENTS.md says to work on both
+# at once: go.mod is not touched, and nothing is replaced.
+#
+# The file below is how the build tells "no checkout" from a checkout it could
+# not read -- a directory the daemon cannot see arrives empty, without an error.
+# Only this stage has it, so a context that replaced the stage and holds no
+# go.mod fails the build, rather than building the release in its place.
+
+FROM scratch AS cams-api
+COPY <<EOF /RELEASE
+No checkout of cams-api: the agent is built against the release go.mod requires.
+EOF
+
+#----------------------------------------------------------------------------#
 
 FROM golang:${GO_VERSION} AS build
 
@@ -27,6 +48,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
+COPY --from=cams-api / /cams-api/
 
 # CGO_ENABLED=0 because nothing here imports "C": the binaries come out static,
 # so the runtime stage needs no Go runtime, no libc matching and no toolchain.
@@ -34,7 +56,15 @@ COPY . .
 # .git out, so there is no revision to stamp. Without the flag the build works
 # all the same; with it, a .git that reached the context could not change the
 # binaries, nor fail the build on a repository git refuses to read.
-RUN CGO_ENABLED=0 GOFLAGS=-buildvcs=false go build -trimpath -o /out/ ./bin/...
+RUN set -e \
+ && if [ -f /cams-api/go.mod ]; then \
+        echo "cams-api: the checkout given as a build context, not go.mod's"; \
+        go work init . /cams-api; \
+    elif [ ! -f /cams-api/RELEASE ]; then \
+        echo "error: the cams-api build context holds no go.mod; is it a cams-api checkout, and can the daemon read it?" >&2; \
+        exit 1; \
+    fi \
+ && CGO_ENABLED=0 GOFLAGS=-buildvcs=false go build -trimpath -o /out/ ./bin/...
 
 #----------------------------------------------------------------------------#
 

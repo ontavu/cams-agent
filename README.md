@@ -36,6 +36,10 @@ docker run --rm --network host -e CAMS_ONVIF_PASSWORD=... cams-agent:local \
     cams-agent --user <user> --control <hub>:6000 --media <hub>:6001
 ```
 
+`--build-context cams-api=../cams-api` builds it against a cams-api checkout rather than
+the release `go.mod` requires, through a `go.work` made inside the build: how a change of
+the contract is tried before it is a release. The `Dockerfile` says how.
+
 **It takes the host's network namespace**, and that is not a setting to relax. Discovery
 is WS-Discovery: a multicast probe sent per interface, over the interfaces the agent can
 enumerate. Inside a bridge namespace that is one veth, the probe never leaves the host and
