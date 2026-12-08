@@ -193,7 +193,7 @@ func (cam *Agent) runStreamOnce(ctx context.Context) error {
 	}
 	sdp := string(sdpResp.Body)
 	cam.debug().
-		Str("url", desc.BaseURL.String()).
+		Str("base", redacted(desc.BaseURL)).
 		Str("sdp", sdp).
 		Interface("medias", desc.Medias).
 		Msg("streams described")
@@ -336,38 +336,43 @@ func (cam *Agent) queryMediaUrl(ctx context.Context) (*base.URL, error) {
 		GopLength: chosen.gop,
 	})
 
-	streamURI, err := cam.credentialled(chosen.uri)
-	if err != nil {
-		return nil, fmt.Errorf("credentials: %w", err)
-	}
-	sourceUrl, err := base.ParseURL(streamURI)
+	// Parsed before the credentials go in, never after: a parse error quotes
+	// the URL it was given, and that error is logged.
+	sourceUrl, err := base.ParseURL(chosen.uri)
 	if err != nil {
 		return nil, fmt.Errorf("parse: %w", err)
 	}
+	cam.credentialled(sourceUrl)
 
-	// Logged without the credentials. This used to print the URL twice, both
-	// times with the camera's password in it.
-	safe := url.URL(*sourceUrl)
-	safe.User = nil
-	cam.debug().Str("source", safe.String()).Msg("STREAM")
+	cam.debug().Str("source", redacted(sourceUrl)).Msg("STREAM")
 	return sourceUrl, nil
 }
 
 // credentialled puts the camera's credentials where gortsplib looks for them,
 // which is the URL's userinfo.
 //
-// Through net/url rather than by surgery on the "rtsp://" prefix, which is what
-// the SDK does: a password holding a slash or an at-sign survives this, and any
-// credentials the camera put in the URI itself are replaced rather than
+// On the parsed URL rather than by surgery on the "rtsp://" prefix, which is
+// what the SDK does: a password holding a slash or an at-sign survives this,
+// and any credentials the camera put in the URI itself are replaced rather than
 // producing two sets.
-func (cam *Agent) credentialled(raw string) (string, error) {
+func (cam *Agent) credentialled(u *base.URL) {
 	if cam.user == "" {
-		return raw, nil
+		return
 	}
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return "", fmt.Errorf("parse: %w", err)
+	u.User = url.UserPassword(cam.user, cam.password)
+}
+
+// redacted is u as it may be logged: without its userinfo.
+//
+// The userinfo is where credentialled put the camera's password, and gortsplib
+// copies it into every URL it derives from that one -- a description's BaseURL
+// among them. So every URL this package logs goes through here, whichever one
+// it is: the password reached the log once through each of two of them.
+func redacted(u *base.URL) string {
+	if u == nil {
+		return ""
 	}
-	parsed.User = url.UserPassword(cam.user, cam.password)
-	return parsed.String(), nil
+	safe := url.URL(*u)
+	safe.User = nil
+	return safe.String()
 }
