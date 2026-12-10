@@ -3,7 +3,7 @@
 .github
 .claude
 /cams-agent
-/cams-cli
+/cams-agent-cli
 *.test
 *.out
 *.prof

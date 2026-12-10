@@ -45,7 +45,7 @@ go vet ./...
 log "go build ./bin/..."
 go build -o "$scratch/bin/" ./bin/...
 "$scratch/bin/cams-agent" --help > /dev/null
-"$scratch/bin/cams-cli" --help > /dev/null
+"$scratch/bin/cams-agent-cli" --help > /dev/null
 
 # An agent package is imported by main and nothing else; see AGENTS.md. A
 # controller package may be named by an agent, an agent package never.

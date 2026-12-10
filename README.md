@@ -6,10 +6,13 @@ and relays their streams to a hub. It is two commands:
 * **`cams-agent`** discovers the ONVIF cameras it can see, registers their streams with the
   hub, and uploads a stream when it is told to. It only dials out, which is what lets it
   live behind a NAT.
-* **`cams-cli`** is the client for one-off work. `cams-cli cam play` finds a camera and
-  records its stream into a [capture archive](#the-capture-archive), with no hub at all.
-  `cams-cli hub play <user> <camera>` asks the hub to have an agent upload a stream, as
-  the operator `cams-cli hub login` logged in.
+* **`cams-agent-cli`** is the agent's client, for one-off work beside the cameras.
+  `cams-agent-cli cam play` finds a camera and records its stream into a
+  [capture archive](#the-capture-archive), with no hub at all.
+
+The hub's own client, which logs a person in and asks the hub for a stream, is
+`cams-hub-cli`, built with the hub: [cams's ARCHITECTURE.md](https://github.com/ontavu/cams/blob/main/ARCHITECTURE.md#the-role-of-each-entity)
+says what each client talks to, and as whom.
 
 How it works inside, and the calls it makes to the hub, are in
 [cams-api](https://github.com/ontavu/cams-api), and builds on
@@ -58,18 +61,15 @@ traffic.
 
 ```shell
 cams-agent --tls-cert agent.pem --tls-key agent.key     # the hub on 127.0.0.1 by default
-cams-cli hub login --issuer <url> --client-id <id>      # log in, once
-cams-cli hub play <user> <camera>       # ask the hub for one stream, as who logged in
-cams-cli cam play <host[:port]>         # record a camera, with no hub
+cams-agent-cli cam play <host[:port]>                   # record a camera, with no hub
 ```
 
-`<user>` is the agent's account: the DNS name of its certificate, as
-[the link to the hub](#the-link-to-the-hub) says. `<camera>` is the identifier
-the camera is registered under, which `cams-agent` logs as the `key` of each device it
-adds, beside its `endpoint`; the `uuid` of a [configured camera](#configuration) sets it.
-`hub play` reaches the hub at `127.0.0.1:6001`, the
-operator's port, unless `--control` names another. The hub reaches an agent only through the control stream the
-agent opened, so `hub play` fails until that stream is up.
+The agent registers each camera under the account of
+[its certificate](#the-link-to-the-hub), and under an identifier it logs as the `key` of
+each device it adds, beside its `endpoint`; the `uuid` of a
+[configured camera](#configuration) sets it. Those two are what a stream is asked for by,
+with `cams-hub-cli play <user> <camera>`. The hub reaches an agent only through the
+control stream the agent opened, so nothing is asked of it until that stream is up.
 
 `cam play` finds the camera at `<host[:port]>` by WS-Discovery, on every interface or on
 the one `--interface` names, and records ten seconds of its stream; Ctrl-C ends it sooner.
@@ -87,10 +87,9 @@ runs at start-up either way, and the rescan interval is unaffected.
 ### The link to the hub
 
 The hub is reached through the proxy in front of it, over TLS 1.3, which has one port per
-kind of caller: `:6000` for the agents, `:6001` for an operator. The proxy routes each call
-by its service, so the agent dials one address for its registrations, its control stream
-and its uploads, and `--media` is only for a hub without a proxy. Each of the two commands
-proves who it is in its own way.
+kind of caller: `:6000` for the agents, `:6001` for `cams-hub-cli`. The proxy routes each
+call by its service, so the agent dials one address for its registrations, its control
+stream and its uploads, and `--media` is only for a hub without a proxy.
 
 * **`cams-agent` presents a certificate**, `--tls-cert` and `--tls-key`, and refuses to
   start without one. Its one DNS name is the account the cameras are registered under: the
@@ -98,53 +97,23 @@ proves who it is in its own way.
   registration that names another. So `--user` can only repeat it, and a different one
   stops the agent at start-up. The certificate comes from whoever runs the hub; cams's
   sandbox mints one.
-* **`cams-cli hub play` sends an access token**, the operator's, which
-  [`hub login`](#logging-in) got for them. A token of another origin, a script's, is read
-  from `--token-file` or `CAMS_HUB_TOKEN`, and never from a flag's value: a token on a
-  command line is visible in `ps`. Without one the proxy answers `UNAUTHENTICATED`, and
-  with a token whose roles do not allow it, `PERMISSION_DENIED`; `cams-cli` says which.
 * **`--tls-ca`** is the authority the hub's certificate must chain to, the system's when
   it is not given, and **`--tls-server-name`** the name it must carry when that is not the
   endpoint's host. Every TLS setting is a path, so that no key travels through a flag.
 
-**`--insecure`** is the other way, and the only one: cleartext, no certificate, no token,
-for a hub with no proxy in front of it, such as cams-hub's processes run on their own. The
+**`--insecure`** is the other way, and the only one: cleartext, and no certificate, for a
+hub with no proxy in front of it, such as cams-hub's processes run on their own. The
 account is then whatever `--user` or the configuration says, `plop` by default, and
 whoever can reach the hub can claim any; keep such a hub on this host. Its two planes are
 then two processes: the agent uploads to `127.0.0.1:6001` unless `--media` says otherwise,
-refuses one address for both, and `hub play` asks the control plane, `127.0.0.1:6000`. Both commands
-refuse `--insecure` beside a TLS setting, and `cams-cli` beside a token.
+and refuses one address for both. It refuses `--insecure` beside a TLS setting.
 
 What the hub decides about *which* camera a caller may reach is not built yet: see
 [cams's TODO.md](https://github.com/ontavu/cams/blob/main/TODO.md#1-authentication-and-authorization).
 
-### Logging in
-
-`cams-cli hub login` logs the operator in at the identity provider whose tokens the hub's
-proxy accepts, by the device flow of [RFC 8628](https://datatracker.ietf.org/doc/html/rfc8628):
-it shows a page to open, in any browser on any machine, and a code to check there, then
-waits until the login is confirmed. `--issuer` is the identity provider, `--client-id`
-`cams-cli`'s client there -- whoever runs the hub says both -- and `--tls-ca` the authority
-its certificate must chain to, the system's when it is not given. Once logged in,
-`hub login` alone logs in again where the last login did. Where the login is to be kept is
-checked before any code is shown, and a file there that is not a login is left alone.
-
-The login is kept in `$XDG_STATE_HOME/cams/hub-login.json`, `~/.local/state/...` by
-default, or wherever `--login-file` says, readable by its owner alone: the access token,
-the refresh token, where to refresh them, and the authority itself rather than its path.
-`hub play` sends that token when neither `--token-file` nor `CAMS_HUB_TOKEN` gives one --
-or the token of the login `hub play --login-file` names -- and refreshes it first when it
-is about to expire. An identity provider that cannot be reached leaves the token as it is,
-sent while it lasts; one that refuses the refresh ends the login, and `hub play` then says
-how to log in again. No token is ever printed. `hub play --insecure` reads no login, since
-cleartext takes no token.
-
-A `CAMS_HUB_TOKEN` left set is sent before the login: `hub login` says so when it is, and
-a token the hub refuses is named, with what to do about it.
-
 ### The capture archive
 
-`cams-cli cam play` writes `cams-capture-*.tar` in the temporary directory (`$TMPDIR`,
+`cams-agent-cli cam play` writes `cams-capture-*.tar` in the temporary directory (`$TMPDIR`,
 else `/tmp`) and logs its path. It is a GNU tar with one entry per frame, in arrival
 order: `000001.t0.sdp`, `000002.t0.rtp`, `000003.t0.rtcp`... The number orders the
 entries, `t<N>` is the media's position in the session description, from 0, and the
@@ -157,7 +126,7 @@ every media.
 Four places, and the later one wins: the compiled-in defaults, then `--config`,
 then the environment, then the flags. Only the two ONVIF credentials come from
 the environment — `CAMS_ONVIF_USER` and `CAMS_ONVIF_PASSWORD`, the same two names
-`cams-cli` takes — because a password on a command line is visible in `ps` to
+`cams-agent-cli` takes — because a password on a command line is visible in `ps` to
 every user of the machine and lands in the shell history.
 
 The file is JSON, and every field it omits keeps its default:
@@ -212,7 +181,7 @@ under one `uuid`, stop the agent at start-up. For each:
 * `address` is the host, or `host:port` when its ONVIF service is not on port 80. Not a
   URL: the device service is reached at `http://<address>/onvif/device_service`.
 * `uuid` is the identifier the camera is registered under, the `<camera>` of
-  `hub play`. Left out, the device is asked for its endpoint reference (`urn:uuid:...`),
+  `cams-hub-cli play`. Left out, the device is asked for its endpoint reference (`urn:uuid:...`),
   which is the identifier discovery would have reported; a camera that cannot answer that
   needs it set.
 * `user` and `password` replace the agent's ONVIF credentials for that camera, each on

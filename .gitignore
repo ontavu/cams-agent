@@ -1,7 +1,7 @@
 # The two commands, when built into the clone by `go build ./bin/<name>`.
 # Anchored: bin/ holds this repository's own sources.
 /cams-agent
-/cams-cli
+/cams-agent-cli
 
 # Test binaries and profiles.
 *.test

@@ -1,4 +1,4 @@
-# The image of the LAN side: cams-agent and cams-cli, and nothing else.
+# The image of the LAN side: cams-agent and cams-agent-cli, and nothing else.
 #
 #   docker build -t cams-agent:local .
 #   docker run --rm --network host -e CAMS_ONVIF_PASSWORD=... \
@@ -85,10 +85,10 @@ RUN set -ex \
  && groupadd --gid ${CAMS_UID} cams \
  && useradd --uid ${CAMS_UID} --gid ${CAMS_UID} --no-create-home --shell /usr/sbin/nologin cams
 
-COPY --from=build /out/cams-agent /out/cams-cli /usr/local/bin/
+COPY --from=build /out/cams-agent /out/cams-agent-cli /usr/local/bin/
 
 # Checked here rather than discovered by a deployment.
-RUN cams-agent --help > /dev/null && cams-cli --help > /dev/null
+RUN cams-agent --help > /dev/null && cams-agent-cli --help > /dev/null
 
 USER cams
 CMD ["cams-agent"]

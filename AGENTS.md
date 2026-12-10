@@ -1,6 +1,6 @@
 # cams-agent
 
-Read [README.md](README.md) first: what the agent and `cams-cli` are, how they are built,
+Read [README.md](README.md) first: what the agent and `cams-agent-cli` are, how they are built,
 run and configured. [ARCHITECTURE.md](ARCHITECTURE.md) is what the agent is made of. This
 file holds the rules for changing it; [The documents here](#the-documents-here) says which
 of the three owns what.
@@ -45,10 +45,10 @@ a fork of it**. The agent once depended on a modified copy, for the hooks `Liste
 `DialContext` and `Tunnel`, and all three are upstream now.
 
 `cams-go-utils` knows nothing of the contract, so its gRPC helpers apply no keepalive
-unless told to. **Every dial passes `wire.DialOptions()...`**, and there are two: the
-agent's, in `bin/cams-agent/dial.go`, which both upstreams share, and cams-cli's, in
-`bin/cams-cli/hub.go`. A dial that forgets them still connects. It just has no keepalive,
-so behind a NAT the agent becomes the zombie that cams-api's `wire/keepalive.go` describes.
+unless told to. **Every dial passes `wire.DialOptions()...`**, and there is one: the
+agent's, in `bin/cams-agent/dial.go`, which both upstreams share. A dial that forgets them
+still connects. It just has no keepalive, so behind a NAT the agent becomes the zombie
+that cams-api's `wire/keepalive.go` describes.
 
 **The control stream and every upload each hold a connection of their own.** Never one
 `grpc.ClientConn` for two of them: every stream on an HTTP/2 connection shares its
@@ -57,9 +57,9 @@ others back with it -- the control stream above all, which carries `STOP`.
 
 **Cleartext is `--insecure`, by name, and nothing else.** No zero value, missing file or
 empty setting falls back to it: `upagent.New` refuses a configuration with no dialer, and
-the agent refuses to start with no certificate. **A key or a token is a path or an
-environment variable**, never a flag's value, and reaches no log and no error message;
-`utils.BearerToken` prints as redacted whatever prints it.
+the agent refuses to start with no certificate. **A key is a path, and a camera's
+password an environment variable**, never a flag's value, and neither reaches a log or an
+error message.
 
 ## The agents talk over the bus, not through each other
 
@@ -287,7 +287,7 @@ A mistake is fixed by the next version.
 
 ## The documents here
 
-* **The README is what the agent and `cams-cli` are and how to run them;
+* **The README is what the agent and `cams-agent-cli` are and how to run them;
   `ARCHITECTURE.md` is what the agent is made of; this file is what must stay true when
   either changes.** A fact lives in the one that owns it and is linked from the others.
   The ownership tree of the agents is described in `ARCHITECTURE.md`, and the rule that

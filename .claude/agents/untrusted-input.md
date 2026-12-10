@@ -45,7 +45,7 @@ Not yours -- name the right one and move on:
   lifetimes, contexts, channels, locks. You judge whether a peer can make a wait or an
   allocation unbounded; it judges the code that bounds it.
 * **`cli-ux-reviewer`**: flags, output and exit codes. An operator's flag is not a peer's
-  input; a camera's identifier printed by `cams-cli` is.
+  input; a camera's identifier printed by `cams-agent-cli` is.
 * **`resilience-tester`**: it lands tests. You write the test for your top finding out in
   the report; it is the one that proves the rest and pins them.
 * **The dependencies.** A defect inside `go-wsd` or `onvif` belongs to that repository,
@@ -149,10 +149,10 @@ often are**: a camera's identifier, a hub's stream identifier. `agentbus/protoco
 (`DecodeRequest`, `EncodeErr`) and `mediabus/protocol.go` (`DecodeFrame`) are parsers all
 the same, and the `ERR` text is what a caller is told.
 
-**Configuration and `cams-cli`.** `bin/cams-agent/config.go` (`LoadFile`, the
-`CAMS_ONVIF_*` environment, flags), `lanagent/static.go`. `bin/cams-cli/cam.go` drives a
-camera itself -- discovery, ONVIF, RTSP, a tar of what it received -- and prints what it
-found; `bin/cams-cli/hub.go` calls `Viewer`.
+**Configuration and `cams-agent-cli`.** `bin/cams-agent/config.go` (`LoadFile`, the
+`CAMS_ONVIF_*` environment, flags), `lanagent/static.go`. `bin/cams-agent-cli/cam.go`
+drives a camera itself -- discovery, ONVIF, RTSP, a tar of what it received -- and prints
+what it found.
 
 **Seams and tables to extend.** `newFixture`, `fakeAppliance`, `mediaEndpoint`
 (camagent); `fakeLan`, `fakeStream`, `fakeRegistrar`, `blockingStream`, `serveAgent`

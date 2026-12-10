@@ -166,7 +166,7 @@ func (cfg *AgentConfig) LoadString(encoded string) error {
 	return nil
 }
 
-// Where the ONVIF credentials come from, with the same two names cams-cli
+// Where the ONVIF credentials come from, with the same two names cams-agent-cli
 // takes them under: there is one vocabulary for this on the wire and there
 // should be one here.
 //

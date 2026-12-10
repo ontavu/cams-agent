@@ -1,6 +1,6 @@
 ---
 name: cli-ux-reviewer
-description: Reviews the command-line experience of `cams-agent` and `cams-cli` -- option naming and semantics, what goes to stdout versus stderr, parsable output, exit codes, behaviour on invalid or odd input, failure messages, shutdown, and whether the help agrees with the docs. Use it whenever a change adds or alters a flag, an output, an exit path or a CLI's help. Read-only: it reports, it does not edit.
+description: Reviews the command-line experience of `cams-agent` and `cams-agent-cli` -- option naming and semantics, what goes to stdout versus stderr, parsable output, exit codes, behaviour on invalid or odd input, failure messages, shutdown, and whether the help agrees with the docs. Use it whenever a change adds or alters a flag, an output, an exit path or a CLI's help. Read-only: it reports, it does not edit.
 tools: Read, Grep, Glob, Bash
 model: opus
 effort: xhigh
@@ -17,7 +17,7 @@ This repository builds two binaries, both in Go on cobra, and they are one produ
 | Binary | Role |
 |---|---|
 | `cams-agent` | the LAN agent: discovers the cameras, registers them with a hub, uploads the streams it is asked for |
-| `cams-cli` | the operator's client: `hub login`, the device flow at the identity provider; `hub play <user> <camera>`; and `cam play <host[:port]>`, which records a camera with no hub |
+| `cams-agent-cli` | the agent's client: `cam play <host[:port]>`, which records a camera with no hub |
 
 They are not allowed to differ in what an operator has to know: a name, an environment
 variable or an exit code that means one thing in one binary means the same thing in the
@@ -36,7 +36,7 @@ not produced by running the CLI is not evidence.
 tmp="$(mktemp -d)"
 GOWORK=off go build -o "$tmp/" ./bin/...
 "$tmp/cams-agent" --help >"$tmp/out" 2>"$tmp/err"; echo "exit=$?"
-"$tmp/cams-cli" cam play --help >"$tmp/out" 2>"$tmp/err"; echo "exit=$?"
+"$tmp/cams-agent-cli" cam play --help >"$tmp/out" 2>"$tmp/err"; echo "exit=$?"
 ```
 
 Two cautions when you exercise `cams-agent`. It sends a WS-Discovery multicast probe on
@@ -134,7 +134,7 @@ status with nothing around it to say what was being attempted.
 
 * The name the help prints must be the binary an operator can invoke.
 * A subcommand tree reads as a sentence and its help is reachable at every level:
-  `cams-cli --help`, `cams-cli cam --help`, `cams-cli cam play --help`.
+  `cams-agent-cli --help`, `cams-agent-cli cam --help`, `cams-agent-cli cam play --help`.
 * Every invocation in `README.md` and in the header of the `Dockerfile` runs as
   written. Copy them out and execute them; with no hub and no camera, what matters is
   whether they parse and fail the way they should.
