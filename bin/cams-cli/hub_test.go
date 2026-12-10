@@ -84,7 +84,8 @@ func hub(t *testing.T, creds credentials.TransportCredentials, v *viewer) string
 	go func() { served <- srv.Serve(lis) }()
 	t.Cleanup(func() {
 		srv.Stop()
-		if err := <-served; err != nil {
+		// A hub stopped before Serve began, since nothing dialled it, says so.
+		if err := <-served; err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 			t.Errorf("Serve: %v", err)
 		}
 	})

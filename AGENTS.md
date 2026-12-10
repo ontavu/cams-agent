@@ -132,10 +132,9 @@ trusted.
 
 New or modified logic ships with its tests, in the same change.
 
-* Every package but `bin/cams-cli` has tests. Prefer
-  adding a test over matching the surrounding absence, and prefer a narrow interface on
-  the consumer side over a fixture that needs a server: `upagent` tests its whole gRPC
-  logic against `pb.RegistrarClient` and a two-line `controlStream`.
+* Every package has tests. Prefer a narrow interface on the consumer side over a fixture
+  that needs a server: `upagent` tests its whole gRPC logic against `pb.RegistrarClient`
+  and a two-line `controlStream`.
 * Anything touching goroutines or channels must also pass `go test -race ./...`.
 * Test through the exported API where possible; these packages are small enough that it
   is rarely a real constraint.

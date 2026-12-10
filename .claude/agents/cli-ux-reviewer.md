@@ -17,7 +17,7 @@ This repository builds two binaries, both in Go on cobra, and they are one produ
 | Binary | Role |
 |---|---|
 | `cams-agent` | the LAN agent: discovers the cameras, registers them with a hub, uploads the streams it is asked for |
-| `cams-cli` | the operator's client: `hub play <user> <camera>`, and `cam play <host[:port]>`, which records a camera with no hub |
+| `cams-cli` | the operator's client: `hub login`, the device flow at the identity provider; `hub play <user> <camera>`; and `cam play <host[:port]>`, which records a camera with no hub |
 
 They are not allowed to differ in what an operator has to know: a name, an environment
 variable or an exit code that means one thing in one binary means the same thing in the

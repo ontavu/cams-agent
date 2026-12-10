@@ -8,7 +8,8 @@ and relays their streams to a hub. It is two commands:
   live behind a NAT.
 * **`cams-cli`** is the client for one-off work. `cams-cli cam play` finds a camera and
   records its stream into a [capture archive](#the-capture-archive), with no hub at all.
-  `cams-cli hub play <user> <camera>` asks the hub to have an agent upload a stream.
+  `cams-cli hub play <user> <camera>` asks the hub to have an agent upload a stream, as
+  the operator `cams-cli hub login` logged in.
 
 How it works inside, and the calls it makes to the hub, are in
 [cams-api](https://github.com/ontavu/cams-api), and builds on
@@ -57,7 +58,8 @@ traffic.
 
 ```shell
 cams-agent --tls-cert agent.pem --tls-key agent.key     # the hub on 127.0.0.1 by default
-cams-cli hub play <user> <camera>       # ask the hub for one stream, with a token
+cams-cli hub login --issuer <url> --client-id <id>      # log in, once
+cams-cli hub play <user> <camera>       # ask the hub for one stream, as who logged in
 cams-cli cam play <host[:port]>         # record a camera, with no hub
 ```
 
@@ -96,10 +98,11 @@ proves who it is in its own way.
   registration that names another. So `--user` can only repeat it, and a different one
   stops the agent at start-up. The certificate comes from whoever runs the hub; cams's
   sandbox mints one.
-* **`cams-cli hub play` sends an access token**, the operator's, read from `--token-file`
-  or else from `CAMS_HUB_TOKEN`, and never from a flag's value: a token on a command line
-  is visible in `ps`. Without one the proxy answers `UNAUTHENTICATED`, and with a token
-  whose roles do not allow it, `PERMISSION_DENIED`; `cams-cli` says which.
+* **`cams-cli hub play` sends an access token**, the operator's, which
+  [`hub login`](#logging-in) got for them. A token of another origin, a script's, is read
+  from `--token-file` or `CAMS_HUB_TOKEN`, and never from a flag's value: a token on a
+  command line is visible in `ps`. Without one the proxy answers `UNAUTHENTICATED`, and
+  with a token whose roles do not allow it, `PERMISSION_DENIED`; `cams-cli` says which.
 * **`--tls-ca`** is the authority the hub's certificate must chain to, the system's when
   it is not given, and **`--tls-server-name`** the name it must carry when that is not the
   endpoint's host. Every TLS setting is a path, so that no key travels through a flag.
@@ -114,6 +117,30 @@ refuse `--insecure` beside a TLS setting, and `cams-cli` beside a token.
 
 What the hub decides about *which* camera a caller may reach is not built yet: see
 [cams's TODO.md](https://github.com/ontavu/cams/blob/main/TODO.md#1-authentication-and-authorization).
+
+### Logging in
+
+`cams-cli hub login` logs the operator in at the identity provider whose tokens the hub's
+proxy accepts, by the device flow of [RFC 8628](https://datatracker.ietf.org/doc/html/rfc8628):
+it shows a page to open, in any browser on any machine, and a code to check there, then
+waits until the login is confirmed. `--issuer` is the identity provider, `--client-id`
+`cams-cli`'s client there -- whoever runs the hub says both -- and `--tls-ca` the authority
+its certificate must chain to, the system's when it is not given. Once logged in,
+`hub login` alone logs in again where the last login did. Where the login is to be kept is
+checked before any code is shown, and a file there that is not a login is left alone.
+
+The login is kept in `$XDG_STATE_HOME/cams/hub-login.json`, `~/.local/state/...` by
+default, or wherever `--login-file` says, readable by its owner alone: the access token,
+the refresh token, where to refresh them, and the authority itself rather than its path.
+`hub play` sends that token when neither `--token-file` nor `CAMS_HUB_TOKEN` gives one --
+or the token of the login `hub play --login-file` names -- and refreshes it first when it
+is about to expire. An identity provider that cannot be reached leaves the token as it is,
+sent while it lasts; one that refuses the refresh ends the login, and `hub play` then says
+how to log in again. No token is ever printed. `hub play --insecure` reads no login, since
+cleartext takes no token.
+
+A `CAMS_HUB_TOKEN` left set is sent before the login: `hub login` says so when it is, and
+a token the hub refuses is named, with what to do about it.
 
 ### The capture archive
 

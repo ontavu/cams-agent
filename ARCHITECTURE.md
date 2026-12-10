@@ -144,7 +144,7 @@ flowchart LR
 | Path | Contents |
 |---|---|
 | `bin/cams-agent/` | The agent's entry point: the configuration, the ownership tree, and the media sink that uploads a camera's stream (`upstream_media.go`). |
-| `bin/cams-cli/` | `cams-cli`: `hub play`, through the hub's `Viewer` service, and `cam play`, which drives a camera itself, with no hub. |
+| `bin/cams-cli/` | `cams-cli`: `hub login`, the operator's login at the identity provider; `hub play`, through the hub's `Viewer` service; and `cam play`, which drives a camera itself, with no hub. |
 | `agentbus/` | The control bus: REQ/REP, one line of text per command. Framing, client side, serving loop. No vocabulary of its own. |
 | `mediabus/` | The data bus: PUSH/PULL, binary media frames. The camera connects, the upstream binds. |
 | `camagent/` | The agent of one camera: the ONVIF query of its media profiles, the RTSP session, and pushing the media frames onto the data bus. Imported only by `main`. |
