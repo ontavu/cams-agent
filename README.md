@@ -73,9 +73,16 @@ control stream the agent opened, so nothing is asked of it until that stream is 
 
 `cam play` finds the camera at `<host[:port]>` by WS-Discovery, on every interface or on
 the one `--interface` names, and records ten seconds of its stream; Ctrl-C ends it sooner.
-The address is compared exactly with the one the camera advertises, which `cams-agent`
-logs as the `endpoint`: usually the bare host, with a port only when the camera advertises
-one. It needs `CAMS_ONVIF_PASSWORD`, and takes `CAMS_ONVIF_USER`, `admin` by default.
+It prints the path of the [archive](#the-capture-archive) on stdout once it is closed, and
+nothing else there. The address is compared exactly with the one the camera advertises,
+which `cams-agent` logs as the `endpoint`: usually the bare host, with a port only when the
+camera advertises one. It needs `CAMS_ONVIF_PASSWORD`, and takes `CAMS_ONVIF_USER`, `admin`
+by default.
+
+`cams-agent-cli` exits as `cams-hub-cli` does: 0 when done, 1 when what it was asked
+failed, 2 when the command line is wrong and nothing was tried, and 128 and the signal's
+number when a signal stopped it: 130 for Ctrl-C. A second signal ends it at once, should
+the first not.
 
 The flags of `cams-agent`: `--config`, `--user`, `--control`, `--media`, `--speed`, and
 those of [the link to the hub](#the-link-to-the-hub): `--tls-ca`, `--tls-cert`,
@@ -114,12 +121,12 @@ What the hub decides about *which* camera a caller may reach is not built yet: s
 ### The capture archive
 
 `cams-agent-cli cam play` writes `cams-capture-*.tar` in the temporary directory (`$TMPDIR`,
-else `/tmp`) and logs its path. It is a GNU tar with one entry per frame, in arrival
-order: `000001.t0.sdp`, `000002.t0.rtp`, `000003.t0.rtcp`... The number orders the
-entries, `t<N>` is the media's position in the session description, from 0, and the
-extension says what the entry holds: the session description the camera returned, or one
-raw RTP or RTCP packet. The description itself is filed under `t0`, since it describes
-every media.
+else `/tmp`), logs its path when it opens it, and prints it once it is closed. It is a GNU
+tar with one entry per frame, in arrival order: `000001.t0.sdp`, `000002.t0.rtp`,
+`000003.t0.rtcp`... The number orders the entries, `t<N>` is the media's position in the
+session description, from 0, and the extension says what the entry holds: the session
+description the camera returned, or one raw RTP or RTCP packet. The description itself is
+filed under `t0`, since it describes every media.
 
 ## Configuration
 

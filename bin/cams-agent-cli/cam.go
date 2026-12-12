@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"net/http"
 	"os"
@@ -94,7 +95,9 @@ func interfacesToProbe(pinned string) ([]string, error) {
 	return itfs, nil
 }
 
-func camPlay(ctx context.Context, addr, pinned string) error {
+// camPlay records the camera at addr into an archive, and prints its path on
+// out once the archive is closed.
+func camPlay(ctx context.Context, addr, pinned string, out io.Writer) error {
 	// Before the discovery rather than after it: a probe that spends seconds
 	// looking for a camera and then refuses for want of a password has wasted
 	// the wait and reported the second-least useful thing it knows.
@@ -117,6 +120,11 @@ func camPlay(ctx context.Context, addr, pinned string) error {
 	// camera is on one of the others.
 	for _, itf := range itfs {
 		devices, derr := wsd.Discover(ctx, itf, wsd.ProbeOptions{})
+		// A discovery that was cancelled answers what it had, and no error:
+		// the camera may only have been missed for it.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if derr != nil {
 			utils.Logger.Debug().Err(derr).Str("interface", itf).Msg("discover")
 			continue
@@ -135,7 +143,15 @@ func camPlay(ctx context.Context, addr, pinned string) error {
 				Interface("device", clientInfo).Str("interface", itf).
 				Msg("OnVif device ready")
 
-			return runOneCamera(ctx, dev, auth)
+			path, err := runOneCamera(ctx, dev, auth)
+			if err != nil {
+				return err
+			}
+			// What a script wants of the run, alone on stdout.
+			if _, err := fmt.Fprintln(out, path); err != nil {
+				return fmt.Errorf("printing the archive's path: %w", err)
+			}
+			return nil
 		}
 	}
 
@@ -144,8 +160,8 @@ func camPlay(ctx context.Context, addr, pinned string) error {
 
 // runOneCamera starts a camera and its media sink and drives the camera
 // through its controller, the way cams-agent does, only for a fixed duration
-// and without retrying.
-func runOneCamera(ctx context.Context, dev sdk.Appliance, auth networking.ClientAuth) error {
+// and without retrying. It returns the path of the archive, closed.
+func runOneCamera(ctx context.Context, dev sdk.Appliance, auth networking.ClientAuth) (string, error) {
 	camID := dev.GetUUID()
 	busURL := "inproc://cams/cli/" + camID
 	mediaURL := "inproc://cams/cli-media/" + camID
@@ -154,7 +170,7 @@ func runOneCamera(ctx context.Context, dev sdk.Appliance, auth networking.Client
 	// dials it once it has a stream to push.
 	sink, err := NewTarMediaSink(mediaURL)
 	if err != nil {
-		return fmt.Errorf("media sink: %w", err)
+		return "", fmt.Errorf("media sink: %w", err)
 	}
 
 	// The agent binds its command endpoint here, so the controller below can
@@ -165,7 +181,7 @@ func runOneCamera(ctx context.Context, dev sdk.Appliance, auth networking.Client
 		if cerr := sink.Close(); cerr != nil {
 			utils.Logger.Warn().Err(cerr).Msg("media sink close")
 		}
-		return fmt.Errorf("camera agent: %w", err)
+		return "", fmt.Errorf("camera agent: %w", err)
 	}
 
 	ctl, err := camctrl.New(camID, busURL)
@@ -176,7 +192,7 @@ func runOneCamera(ctx context.Context, dev sdk.Appliance, auth networking.Client
 		if cerr := sink.Close(); cerr != nil {
 			utils.Logger.Warn().Err(cerr).Msg("media sink close")
 		}
-		return fmt.Errorf("camera controller: %w", err)
+		return "", fmt.Errorf("camera controller: %w", err)
 	}
 	defer func() {
 		if cerr := ctl.Close(); cerr != nil {
@@ -212,7 +228,7 @@ func runOneCamera(ctx context.Context, dev sdk.Appliance, auth networking.Client
 	}()
 
 	if err := ctl.Play(); err != nil {
-		return fmt.Errorf("play: %w", err)
+		return "", fmt.Errorf("play: %w", err)
 	}
 	utils.Logger.Info().Str("action", "start").Msg("stream command")
 
@@ -223,11 +239,12 @@ func runOneCamera(ctx context.Context, dev sdk.Appliance, auth networking.Client
 	utils.Logger.Info().Msg("stream ending")
 
 	if err := ctl.Pause(); err != nil {
-		return fmt.Errorf("pause: %w", err)
+		return "", fmt.Errorf("pause: %w", err)
 	}
 	utils.Logger.Info().Str("action", "stop").Msg("stream command")
 
-	return nil
+	// Closed by the deferred calls above, before the caller reads it.
+	return sink.path, nil
 }
 
 // tarMediaSink is the media upstream of the CLI: it pulls what the camera
@@ -237,6 +254,8 @@ func runOneCamera(ctx context.Context, dev sdk.Appliance, auth networking.Client
 type tarMediaSink struct {
 	puller *mediabus.Puller
 
+	// path is the archive's, kept for after it is closed.
+	path    string
 	file    *os.File
 	archive *tar.Writer
 
@@ -262,6 +281,7 @@ func NewTarMediaSink(bindURL string) (*tarMediaSink, error) {
 
 	return &tarMediaSink{
 		puller:  puller,
+		path:    fout.Name(),
 		file:    fout,
 		archive: tar.NewWriter(fout),
 	}, nil
@@ -323,7 +343,7 @@ func (sink *tarMediaSink) writeFile(tag string, payload []byte) error {
 	sink.packetCounter++
 	path := fmt.Sprintf("%06d", sink.packetCounter) + "." + tag
 	sz := int64(len(payload))
-	utils.Logger.Info().Str("path", path).Int64("size", sz).Msg("entry")
+	utils.Logger.Debug().Str("path", path).Int64("size", sz).Msg("entry")
 
 	hdr := tar.Header{
 		Name:       path,
