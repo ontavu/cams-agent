@@ -57,9 +57,11 @@ others back with it -- the control stream above all, which carries `STOP`.
 
 **Cleartext is `--insecure`, by name, and nothing else.** No zero value, missing file or
 empty setting falls back to it: `upagent.New` refuses a configuration with no dialer, and
-the agent refuses to start with no certificate. **A key is a path, and a camera's
-password an environment variable**, never a flag's value, and neither reaches a log or an
-error message.
+the agent refuses to start with neither a token nor a certificate, and refuses a token
+beside `--insecure`. **A key is a path, the token a path or an environment variable, and a
+camera's password an environment variable**, never a flag's value, and none of them
+reaches a log or an error message: the token is held as cams-go-utils'
+`utils.BearerToken`, which never prints.
 
 ## The agents talk over the bus, not through each other
 

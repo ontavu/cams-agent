@@ -19,13 +19,28 @@ import (
 	"context"
 	"time"
 
+	"github.com/ontavu/cams-api/wire"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 )
 
 // Dialer opens a connection to the hub. It is the binary's to build, because it
-// carries the transport security -- the agent's certificate, the authority the
-// hub's must chain to -- and this package knows nothing of either.
+// carries the credential -- the agent's token or its certificate, the authority
+// the hub's must chain to -- and this package knows nothing of any of them.
 type Dialer func(ctx context.Context, endpoint string) (*grpc.ClientConn, error)
+
+// WithAccount tags an outgoing call with the account the agent names, when it
+// names one: with a certificate, or under --insecure.
+//
+// With a token it names none, and the call carries no user at all, not an empty
+// one: the proxy in front of the hub writes the person the agent acts for into
+// every call, and an empty value would be a claim of the agent's own.
+func WithAccount(ctx context.Context, account string) context.Context {
+	if account == "" {
+		return ctx
+	}
+	return metadata.AppendToOutgoingContext(ctx, wire.KeyUser, account)
+}
 
 // Defaults applied when a period is left at zero.
 const (
@@ -37,15 +52,26 @@ const (
 
 	// DefaultRequestTimeout bounds one unary call to the hub.
 	DefaultRequestTimeout = 30 * time.Second
+
+	// MaxRefusedRetry bounds the wait after the hub refused the agent's
+	// credential. Each refusal in a row doubles the retry period up to it, so
+	// that an agent whose token was revoked asks every few minutes rather than
+	// every second.
+	MaxRefusedRetry = 5 * time.Minute
 )
 
 // Config is what the upstream agent needs to run. It carries no serialisation
 // tags on purpose: the on-disk format belongs to the binary, which maps its own
 // configuration onto this.
 type Config struct {
-	// User identifies the account the local streams belong to. It travels as
-	// gRPC metadata on every call, and inside each registration, where the hub
-	// requires it to agree with the account it knows the agent by.
+	// User identifies the account the local streams belong to, when the agent
+	// names one: the DNS name of its certificate, or what --insecure was given.
+	// It then travels as gRPC metadata on every call, and inside each
+	// registration, where the hub requires it to agree with the account it knows
+	// the agent by.
+	//
+	// With a token it is empty, and the agent names no account anywhere: the
+	// hub knows whose cameras they are by the token.
 	User string
 
 	// ControlAddress is the hub's control plane, as host:port.
@@ -83,6 +109,21 @@ func (cfg *Config) retryPeriod() time.Duration {
 		return cfg.RetryPeriod
 	}
 	return DefaultRetryPeriod
+}
+
+// refusedRetry is the wait after the hub refused the agent's credential
+// refusals times in a row: the retry period, doubled at each refusal after the
+// first, up to MaxRefusedRetry.
+func (cfg *Config) refusedRetry(refusals uint32) time.Duration {
+	base := cfg.retryPeriod()
+	if base >= MaxRefusedRetry {
+		return base
+	}
+	wait := base
+	for i := uint32(1); i < refusals && wait < MaxRefusedRetry; i++ {
+		wait *= 2
+	}
+	return min(wait, MaxRefusedRetry)
 }
 
 func (cfg *Config) requestTimeout() time.Duration {

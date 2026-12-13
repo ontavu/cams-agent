@@ -56,3 +56,34 @@ func TestConfig_NegativeFallsBack(t *testing.T) {
 		t.Fatalf("retryPeriod() = %v, want the default", got)
 	}
 }
+
+// After a refused credential the wait doubles at each refusal in a row, from the
+// retry period, and stops at MaxRefusedRetry.
+func TestConfig_RefusedRetry(t *testing.T) {
+	cfg := Config{RetryPeriod: time.Second}
+	for _, tc := range []struct {
+		refusals uint32
+		want     time.Duration
+	}{
+		{0, time.Second},
+		{1, time.Second},
+		{2, 2 * time.Second},
+		{3, 4 * time.Second},
+		{9, 256 * time.Second},
+		{10, MaxRefusedRetry},
+		// Far past the cap, which no shift may overflow.
+		{1000, MaxRefusedRetry},
+		{^uint32(0), MaxRefusedRetry},
+	} {
+		if got := cfg.refusedRetry(tc.refusals); got != tc.want {
+			t.Errorf("refusedRetry(%d) = %v, want %v", tc.refusals, got, tc.want)
+		}
+	}
+
+	// A retry period beyond the cap is kept: a refusal never waits less than
+	// anything else does.
+	long := Config{RetryPeriod: time.Hour}
+	if got := long.refusedRetry(3); got != time.Hour {
+		t.Errorf("refusedRetry() = %v with an hour's retry period, want an hour", got)
+	}
+}

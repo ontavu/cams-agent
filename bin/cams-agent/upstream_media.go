@@ -16,8 +16,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"sync/atomic"
 	"time"
 
@@ -27,8 +30,9 @@ import (
 	"github.com/ontavu/cams-api/pb"
 	"github.com/ontavu/cams-api/wire"
 	"github.com/ontavu/cams-go-utils/utils"
-	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // frameTypeToPB maps a bus frame onto the gRPC enum.
@@ -52,12 +56,25 @@ func frameTypeToPB(t mediabus.FrameType) (pb.DownstreamMediaFrameType, error) {
 	}
 }
 
+// reopenInterval is the least time between two uploads one sink opens without
+// a new session description. An upload cut under a camera that still streams is
+// reopened at once, but one the hub ends as soon as it opens would otherwise be
+// reopened as fast as the camera sends frames.
+const reopenInterval = time.Second
+
 // grpcMediaSink is the media upstream of one camera: it pulls the frames the
 // camera pushes and forwards them to the hub.
 //
 // It is the passive side of the media bus, so it binds at construction and the
 // camera connects to it. Its state is touched only from the serving goroutine,
 // so it needs no lock.
+//
+// A session description opens an upload, and the next one replaces it. An
+// upload can also end under a camera that still streams -- the proxy in front of
+// the hub ends every upload after an hour, and the hub may end one -- and the
+// sink then opens another, sends it the last session description, and goes on
+// with the frames. The hub starts its session afresh on it, and waits for a
+// keyframe.
 type grpcMediaSink struct {
 	puller *mediabus.Puller
 
@@ -66,11 +83,25 @@ type grpcMediaSink struct {
 	endpoint string
 	dial     upagent.Dialer
 
-	// The stream in progress, if any. A session description opens one and
-	// replaces whatever was there.
-	cnx    *grpc.ClientConn
+	// open starts an upload of the camera's stream, and now is the clock the
+	// reopens are paced by: openUpload and time.Now when nil, and something
+	// else in the tests.
+	open func(ctx context.Context) (pb.Uploader_MediaUploadClient, io.Closer, error)
+	now  func() time.Time
+
+	// The upload in progress, if any, and the connection it holds.
+	cnx    io.Closer
 	upload pb.Uploader_MediaUploadClient
 
+	// sdp is the camera's last session description, kept to begin another
+	// upload of the same stream; opened is when the last upload was opened, or
+	// an attempt made at it.
+	sdp    *pb.DownstreamMediaFrame
+	opened time.Time
+
+	// droppedNoStream counts the frames that came with no upload to take them:
+	// before any session description, or while one that ended waits to be
+	// reopened.
 	droppedNoStream atomic.Uint64
 }
 
@@ -102,73 +133,191 @@ func (sink *grpcMediaSink) Run(ctx context.Context) {
 	sink.puller.Serve(ctx, sink.onFrame)
 }
 
-// onFrame forwards one frame, opening a stream when the camera announces one.
+// onFrame forwards one frame, opening an upload when the camera announces a
+// stream.
+//
+// An error ends the sink, and the camera with it: a session description no
+// upload could be opened for, as before, or what forward says no other upload
+// would change.
 func (sink *grpcMediaSink) onFrame(ctx context.Context, f mediabus.Frame) error {
-	if f.Type == mediabus.FrameSDP {
-		// A banner starts an attempt. Whatever came before is over: a camera
-		// only sends one after establishing a fresh RTSP session.
-		sink.closeStream()
-		if err := sink.openStream(ctx); err != nil {
-			return fmt.Errorf("open upload: %w", err)
-		}
-	}
-
-	if sink.upload == nil {
-		// Media with no banner before it: the hub could not interpret it, so it
-		// is counted rather than forwarded blindly.
-		sink.droppedNoStream.Add(1)
-		return nil
-	}
-
 	kind, err := frameTypeToPB(f.Type)
 	if err != nil {
 		return err
 	}
 
 	// The payload is only valid until this returns, and marshalling the message
-	// copies it, so it does not need copying here.
-	//
-	// The timestamp is taken here rather than at capture: the bus hop is
-	// in-process, so the difference is not measurable, and this is the last
-	// point that still belongs to the agent. It tells the hub how long a packet
-	// took to arrive, which nothing else on the wire can express -- the RTP
-	// timestamps are the camera's own clock, with no relation to wall time.
-	frame := &pb.DownstreamMediaFrame{
-		Type:               kind,
-		Payload:            f.Payload,
-		Track:              uint32(f.Track),
-		ForwardedUnixNanos: time.Now().UnixNano(),
+	// copies it, so it does not need copying here -- but for a session
+	// description, which is kept.
+	frame := &pb.DownstreamMediaFrame{Type: kind, Payload: f.Payload, Track: uint32(f.Track)}
+
+	switch {
+	case f.Type == mediabus.FrameSDP:
+		// A banner starts an attempt. Whatever came before is over: a camera
+		// only sends one after establishing a fresh RTSP session.
+		sink.closeStream()
+		frame.Payload = bytes.Clone(f.Payload)
+		sink.sdp = frame
+		if err := sink.openStream(ctx); err != nil {
+			return fmt.Errorf("open upload: %w", err)
+		}
+	case sink.sdp == nil:
+		// Media with no banner before it: the hub could not interpret it, so it
+		// is counted rather than forwarded blindly.
+		sink.droppedNoStream.Add(1)
+		return nil
 	}
-	// Guarded: this is every frame's path, and %w would make an error of the
-	// nil a successful Send returns.
-	if err := sink.upload.Send(frame); err != nil {
-		return fmt.Errorf("upload %s: %w", f.Type, err)
+
+	return sink.forward(ctx, frame)
+}
+
+// forward sends one frame on the upload in progress.
+//
+// When there is none, or it ended under the frame, it opens another at once and
+// sends it the session description, then the frame. Unless an upload was opened
+// less than reopenInterval ago: the frame is then dropped and counted, and a
+// later one tries again.
+//
+// It returns an error only when no other upload would help: the sink is
+// stopping, or the hub refused the agent's credential.
+func (sink *grpcMediaSink) forward(ctx context.Context, frame *pb.DownstreamMediaFrame) error {
+	if sink.upload != nil {
+		err := sink.send(frame)
+		if err == nil {
+			return nil
+		}
+		if err := sink.cut(ctx, err); err != nil {
+			return err
+		}
+	}
+
+	if sink.clock().Sub(sink.opened) < reopenInterval {
+		sink.droppedNoStream.Add(1)
+		return nil
+	}
+	if err := sink.openStream(ctx); err != nil {
+		if final := sink.final(ctx, err); final != nil {
+			return final
+		}
+		utils.Logger.Warn().Err(err).Str("cam", sink.camID).Msg("upload reopen")
+		sink.droppedNoStream.Add(1)
+		return nil
+	}
+	utils.Logger.Info().Str("cam", sink.camID).Uint64("dropped", sink.droppedNoStream.Swap(0)).
+		Msg("upload reopened")
+
+	// The session description first, which the frame may be.
+	next := []*pb.DownstreamMediaFrame{sink.sdp}
+	if frame != sink.sdp {
+		next = append(next, frame)
+	}
+	for _, f := range next {
+		if err := sink.send(f); err != nil {
+			if err := sink.cut(ctx, err); err != nil {
+				return err
+			}
+			sink.droppedNoStream.Add(1)
+			return nil
+		}
 	}
 	return nil
 }
 
+// send sends one frame on the upload in progress.
+//
+// The timestamp is taken here rather than at capture: the bus hop is
+// in-process, so the difference is not measurable, and this is the last point
+// that still belongs to the agent. It tells the hub how long a packet took to
+// arrive, which nothing else on the wire can express -- the RTP timestamps are
+// the camera's own clock, with no relation to wall time.
+func (sink *grpcMediaSink) send(frame *pb.DownstreamMediaFrame) error {
+	frame.ForwardedUnixNanos = time.Now().UnixNano()
+	return sink.upload.Send(frame)
+}
+
+// cut closes the upload a Send failed on, and returns what forward returns when
+// no other upload would help, or nil.
+//
+// Send says io.EOF when the hub ended the call, and the hub's reason is then the
+// answer to CloseAndRecv.
+func (sink *grpcMediaSink) cut(ctx context.Context, sendErr error) error {
+	err := sendErr
+	if errors.Is(err, io.EOF) {
+		if _, rerr := sink.upload.CloseAndRecv(); rerr != nil {
+			err = rerr
+		}
+	}
+	sink.closeStream()
+
+	if final := sink.final(ctx, err); final != nil {
+		return final
+	}
+	utils.Logger.Warn().Err(err).Str("cam", sink.camID).
+		Msg("upload ended while the camera streams; reopening it")
+	return nil
+}
+
+// final returns err, said as the end of the sink, when no other upload would
+// help, and nil otherwise. Another upload would not help a sink that is
+// stopping, nor a credential the hub refused, which it would only send again:
+// the camera stops, and the hub has to ask for it again.
+func (sink *grpcMediaSink) final(ctx context.Context, err error) error {
+	switch {
+	case ctx.Err() != nil:
+		return fmt.Errorf("upload: %w", err)
+	case status.Code(err) == codes.Unauthenticated:
+		return fmt.Errorf("upload: the hub refused this agent's credential, "+
+			"most likely revoked or mistyped: %w", err)
+	default:
+		return nil
+	}
+}
+
+// openStream opens an upload and makes it the one in progress. When is noted
+// whether it opens or not: a failed attempt counts towards reopenInterval as
+// much as one that opened.
 func (sink *grpcMediaSink) openStream(ctx context.Context) error {
+	sink.opened = sink.clock()
+	open := sink.open
+	if open == nil {
+		open = sink.openUpload
+	}
+	upload, cnx, err := open(ctx)
+	if err != nil {
+		return err
+	}
+	sink.upload, sink.cnx = upload, cnx
+	return nil
+}
+
+// openUpload dials the hub and opens an upload of the camera's stream.
+//
+// The stream travels in the metadata whatever the credential: the proxy in front
+// of the hub reads it to refuse an upload of a camera not bound to this agent.
+// The account only when the agent names one.
+func (sink *grpcMediaSink) openUpload(ctx context.Context) (pb.Uploader_MediaUploadClient, io.Closer, error) {
 	cnx, err := sink.dial(ctx, sink.endpoint)
 	if err != nil {
-		return fmt.Errorf("dial: %w", err)
+		return nil, nil, fmt.Errorf("dial: %w", err)
 	}
 
-	client := pb.NewUploaderClient(cnx)
-	ctx = wire.WithSession(metadata.AppendToOutgoingContext(ctx,
-		wire.KeyUser, sink.userID,
-		wire.KeyStream, sink.camID))
+	ctx = wire.WithSession(metadata.AppendToOutgoingContext(
+		upagent.WithAccount(ctx, sink.userID), wire.KeyStream, sink.camID))
 
-	upload, err := client.MediaUpload(ctx)
+	upload, err := pb.NewUploaderClient(cnx).MediaUpload(ctx)
 	if err != nil {
 		if cerr := cnx.Close(); cerr != nil {
 			utils.Logger.Warn().Err(cerr).Str("cam", sink.camID).Msg("upload close")
 		}
-		return fmt.Errorf("call: %w", err)
+		return nil, nil, fmt.Errorf("call: %w", err)
 	}
+	return upload, cnx, nil
+}
 
-	sink.cnx = cnx
-	sink.upload = upload
-	return nil
+func (sink *grpcMediaSink) clock() time.Time {
+	if sink.now != nil {
+		return sink.now()
+	}
+	return time.Now()
 }
 
 func (sink *grpcMediaSink) closeStream() {

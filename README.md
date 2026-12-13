@@ -38,8 +38,7 @@ protoc, because the gRPC bindings come from cams-api.
 docker build -t cams-agent:local .
 docker run --rm --network host -e CAMS_ONVIF_PASSWORD=... \
     -v /etc/cams/agent:/etc/cams/agent:ro cams-agent:local \
-    cams-agent --control <hub>:6000 --tls-ca /etc/cams/agent/ca.pem \
-    --tls-cert /etc/cams/agent/agent.pem --tls-key /etc/cams/agent/agent.key
+    cams-agent --control <hub>:6000 --token-file /etc/cams/agent/token
 ```
 
 `--build-context cams-api=../cams-api` builds it against a cams-api checkout rather than
@@ -60,16 +59,18 @@ traffic.
 ## Running it
 
 ```shell
-cams-agent --tls-cert agent.pem --tls-key agent.key     # the hub on 127.0.0.1 by default
-cams-agent-cli cam play <host[:port]>                   # record a camera, with no hub
+cams-agent --control <hub>:6000 --token-file agent.token  # 127.0.0.1:6000 by default
+cams-agent-cli cam play <host[:port]>                     # record a camera, with no hub
 ```
 
-The agent registers each camera under the account of
-[its certificate](#the-link-to-the-hub), and under an identifier it logs as the `key` of
-each device it adds, beside its `endpoint`; the `uuid` of a
-[configured camera](#configuration) sets it. Those two are what a stream is asked for by,
-with `cams-hub-cli play <user> <camera>`. The hub reaches an agent only through the
-control stream the agent opened, so nothing is asked of it until that stream is up.
+The agent registers each camera under an identifier it logs as the `key` of each device
+it adds, beside its `endpoint`; the `uuid` of a [configured camera](#configuration) sets
+it. The hub files the camera under the account the agent acts for, which it knows by
+[the agent's credential](#the-link-to-the-hub): the person its token was issued for,
+whom the agent never knows, or the person its certificate was signed for. That account and the
+camera's identifier are what a stream is asked for by, with
+`cams-hub-cli play <user> <camera>`. The hub reaches an agent only through the control
+stream the agent opened, so nothing is asked of it until that stream is up.
 
 `cam play` finds the camera at `<host[:port]>` by WS-Discovery, on every interface or on
 the one `--interface` names, and records ten seconds of its stream; Ctrl-C ends it sooner.
@@ -85,8 +86,8 @@ number when a signal stopped it: 130 for Ctrl-C. A second signal ends it at once
 the first not.
 
 The flags of `cams-agent`: `--config`, `--user`, `--control`, `--media`, `--speed`, and
-those of [the link to the hub](#the-link-to-the-hub): `--tls-ca`, `--tls-cert`,
-`--tls-key`, `--tls-server-name` and `--insecure`.
+those of [the link to the hub](#the-link-to-the-hub): `--token-file`, `--tls-ca`,
+`--tls-cert`, `--tls-key`, `--tls-server-name` and `--insecure`.
 `--speed` shortens the registration loop from five seconds to one, and the check loop --
 every camera pinged, and a count logged -- from ten seconds to one. The first discovery
 runs at start-up either way, and the rescan interval is unaffected.
@@ -98,22 +99,50 @@ kind of caller: `:6000` for the agents, `:6001` for `cams-hub-cli`. The proxy ro
 call by its service, so the agent dials one address for its registrations, its control
 stream and its uploads, and `--media` is only for a hub without a proxy.
 
-* **`cams-agent` presents a certificate**, `--tls-cert` and `--tls-key`, and refuses to
-  start without one. Its one DNS name is the account the cameras are registered under: the
-  proxy writes it into every call, over whatever the agent says, and the hub refuses a
-  registration that names another. So `--user` can only repeat it, and a different one
-  stops the agent at start-up. The certificate comes from whoever runs the hub; cams's
-  sandbox mints one.
+* **A token is how an agent proves who it is.** Add the agent on the hub's page, under
+  *My agents*, or with `cams-hub-cli agents add`, and the hub shows its token. Give it to
+  the agent in a file readable by the agent alone, `--token-file` or `token_file`, or as
+  the value of `CAMS_AGENT_TOKEN`; never on a command line, where `ps` shows it. The agent
+  reads it once, when it starts, trimmed of the whitespace around it, and sends it on
+  every call as `authorization: Bearer <token>`, with no certificate. The proxy asks the
+  hub whose agent it is, and writes the person it acts for into every call, over anything
+  the agent says. So the agent names no account, and a user beside a token, by `--user`
+  or the configuration, stops it at start-up. The hub can revoke a token; a new one takes
+  a restart.
+* **A certificate is the opt-in**, `--tls-cert` and `--tls-key`, for whoever prefers a key
+  that never leaves the machine. From v0.6 the hub signs it, from a request made with the
+  agent's own key, on the hub's page or with `cams-hub-cli agents certify`, and knows the
+  agent by it as by a token: its one DNS name is the agent's id, and the proxy writes the
+  agent's owner into every call. Before v0.6 its one DNS name was the account itself,
+  which the hub required each registration to repeat. The agent sends that name either
+  way, which a hub from v0.6 ignores; so `--user` can only repeat it, and a different one
+  stops the agent at start-up. A token and a certificate together stop the agent too:
+  choose one.
 * **`--tls-ca`** is the authority the hub's certificate must chain to, the system's when
   it is not given, and **`--tls-server-name`** the name it must carry when that is not the
   endpoint's host. Every TLS setting is a path, so that no key travels through a flag.
 
-**`--insecure`** is the other way, and the only one: cleartext, and no certificate, for a
-hub with no proxy in front of it, such as cams-hub's processes run on their own. The
-account is then whatever `--user` or the configuration says, `plop` by default, and
-whoever can reach the hub can claim any; keep such a hub on this host. Its two planes are
-then two processes: the agent uploads to `127.0.0.1:6001` unless `--media` says otherwise,
-and refuses one address for both. It refuses `--insecure` beside a TLS setting.
+With neither a token nor a certificate the agent does not start, and says how to get a
+token.
+
+**`--insecure`** is for development: cleartext, and no credential, for a hub with no
+proxy in front of it, such as cams-hub's processes run on their own. The account is then
+whatever `--user` or the configuration says, `plop` by default, and whoever can reach the
+hub can claim any; keep such a hub on this host. Its two planes are then two processes:
+the agent uploads to `127.0.0.1:6001` unless `--media` says otherwise, and refuses one
+address for both. It refuses `--insecure` beside a TLS setting, and beside a token, which
+would travel in cleartext.
+
+**What the hub refuses.** A camera the hub refuses is skipped until the next registration,
+and the others are registered: one bound to another agent of the same person
+(`FAILED_PRECONDITION`), which they release on the hub to move it here; one past the
+person's cap of cameras (`RESOURCE_EXHAUSTED`); one the hub cannot accept
+(`INVALID_ARGUMENT`); and, from a hub before v0.6, one under another account than the
+certificate's (`PERMISSION_DENIED`). The agent logs each with a hint, at every
+registration. A credential the hub refuses (`UNAUTHENTICATED`), from any call, ends the
+connection: the agent logs that it was most likely revoked or mistyped, and dials again
+after a pause that doubles at each refusal in a row, up to five minutes. A registration
+the hub accepts ends the backoff.
 
 What the hub decides about *which* camera a caller may reach is not built yet: see
 [cams's TODO.md](https://github.com/ontavu/cams/blob/main/TODO.md#1-authentication-and-authorization).
@@ -131,17 +160,17 @@ filed under `t0`, since it describes every media.
 ## Configuration
 
 Four places, and the later one wins: the compiled-in defaults, then `--config`,
-then the environment, then the flags. Only the two ONVIF credentials come from
-the environment — `CAMS_ONVIF_USER` and `CAMS_ONVIF_PASSWORD`, the same two names
-`cams-agent-cli` takes — because a password on a command line is visible in `ps` to
-every user of the machine and lands in the shell history.
+then the environment, then the flags. Only the credentials come from the environment —
+the two of ONVIF, `CAMS_ONVIF_USER` and `CAMS_ONVIF_PASSWORD`, the same two names
+`cams-agent-cli` takes, and the agent's token, `CAMS_AGENT_TOKEN` — because a password on
+a command line is visible in `ps` to every user of the machine and lands in the shell
+history. A variable that is set but empty changes nothing.
 
 The file is JSON, and every field it omits keeps its default:
 
 ```json
 {
-  "tls": { "ca": "/etc/cams/agent/ca.pem",
-           "cert": "/etc/cams/agent/agent.pem", "key": "/etc/cams/agent/agent.key" },
+  "token_file": "/etc/cams/agent/token",
   "discover": ["!lo", "!docker.*", "!veth.*", "!br-.*", "en.*", "eth.*"],
   "control": { "address": "hub.example:6000" },
   "cameras": [ { "address": "192.168.1.64" } ]
@@ -150,9 +179,10 @@ The file is JSON, and every field it omits keeps its default:
 
 | Field | Default | What it is |
 |---|---|---|
-| `user` | the certificate's | The account the cameras are registered under; `--user` overrides it. Over TLS it can only repeat the certificate's DNS name; under `--insecure` it defaults to `plop`. |
+| `token_file` | none | The file holding the agent's token; `CAMS_AGENT_TOKEN`, the token itself, overrides it, and `--token-file` overrides both. A token or a certificate is required unless `--insecure`. |
+| `user` | none | The account the cameras are registered under; `--user` overrides it. Refused beside a token; with a certificate it can only repeat the certificate's DNS name, which it defaults to; under `--insecure` it defaults to `plop`. |
 | `tls.ca` | the system's | The authority the hub's certificate must chain to; `--tls-ca` overrides it. |
-| `tls.cert` | none | The agent's certificate, in PEM; `--tls-cert` overrides it. Required unless `--insecure`. |
+| `tls.cert` | none | The agent's certificate, in PEM, in place of a token; `--tls-cert` overrides it. |
 | `tls.key` | none | Its private key, in PEM; `--tls-key` overrides it. |
 | `tls.server_name` | the endpoints' host | The name the hub's certificate must carry; `--tls-server-name` overrides it. |
 | `camera_user` | `admin` | The cameras' ONVIF user; `CAMS_ONVIF_USER` overrides it. |

@@ -19,13 +19,16 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/ontavu/cams-agent/errkind"
 	"github.com/ontavu/cams-agent/lanagent"
 	"github.com/ontavu/cams-agent/upagent"
+	"github.com/ontavu/cams-go-utils/utils"
 )
 
 const (
@@ -48,8 +51,13 @@ const (
 	DefaultInsecureMediaAddr = "127.0.0.1:6001"
 
 	// InsecureUser is the account of an agent dialling in cleartext that names
-	// none. Over TLS there is no default: the account is the certificate's.
+	// none. Over TLS there is no default: with a certificate the account is the
+	// certificate's, and with a token the agent names none.
 	InsecureUser = "plop"
+
+	// maxTokenSize bounds what is read of a token file. A token is a line, and
+	// a path mistyped as /dev/zero would otherwise be read until memory ran out.
+	maxTokenSize = 16 << 10
 )
 
 // UpstreamConfig is the hub's control endpoint. Timeout, in seconds, bounds
@@ -80,17 +88,19 @@ type CameraConfig struct {
 	Password string `json:"password,omitempty"`
 }
 
-// TLSConfig is how the agent proves who it is to the hub, and checks who the hub
-// is. One for both upstreams, which are two ports of one proxy. Each field is a
-// path, so that a key never travels through a flag or a configuration file.
+// TLSConfig is how the agent checks who the hub is and, when it has a
+// certificate rather than a token, proves who it is. One for both upstreams,
+// which are two ports of one proxy. Each field is a path, so that a key never
+// travels through a flag or a configuration file.
 type TLSConfig struct {
 	// CA is the authority the hub's certificate must chain to. Empty means the
 	// system's pool, which is what a hub with a public certificate needs.
 	CA string `json:"ca"`
 
-	// Cert and Key are the agent's certificate and its key. The certificate
-	// carries the account the agent registers its cameras under, as its one DNS
-	// name, and the hub knows the agent by nothing else.
+	// Cert and Key are the agent's certificate and its key, the opt-in in place
+	// of a token. Its one DNS name is what the agent names as its account: the
+	// account itself for a hub before v0.6, and the agent's id for a hub that
+	// signed it, which knows its owner and ignores what the agent names.
 	Cert string `json:"cert"`
 	Key  string `json:"key"`
 
@@ -100,10 +110,26 @@ type TLSConfig struct {
 }
 
 type AgentConfig struct {
-	// User is the account the cameras are registered under. Over TLS it is the
-	// certificate's, and a different one is refused; it is only ever chosen
-	// freely over --insecure, where it defaults to InsecureUser.
+	// User is the account the cameras are registered under, when the agent
+	// names one. With a certificate it is the certificate's, and a different one
+	// is refused; with a token it is empty, and one configured is refused; it is
+	// only ever chosen freely over --insecure, where it defaults to InsecureUser.
 	User string `json:"user"`
+
+	// TokenFile is the path of the token the hub issued this agent, which is
+	// sent on every call. EnvAgentToken gives the token itself instead; the
+	// token is never a flag's value nor a value in this file.
+	TokenFile string `json:"token_file"`
+
+	// tokenInEnv says that EnvAgentToken, and not TokenFile, is where the token
+	// comes from: the environment spoke after the file, and no flag after it.
+	tokenInEnv bool
+
+	// token is the token once read, by resolveCredential, and tokenFrom where
+	// from: the file's path, or the variable's name. A BearerToken never prints,
+	// and neither field is serialised.
+	token     *utils.BearerToken
+	tokenFrom string
 
 	TLS TLSConfig `json:"tls"`
 
@@ -182,13 +208,21 @@ const (
 	EnvCamPassword = "CAMS_ONVIF_PASSWORD"
 )
 
+// EnvAgentToken is the token the hub issued this agent, for the same two
+// reasons: a token on a command line is visible in ps, and a container is handed
+// its secrets as environment. The configuration names a file instead.
+const EnvAgentToken = "CAMS_AGENT_TOKEN"
+
 // LoadEnv applies what the environment says, over whatever is already there.
 //
-// Only the two credentials: everything else a deployment varies is either a
-// flag or a line in the configuration file, and both of those are visible in a
-// way an environment variable is not. An unset variable changes nothing, so
-// that a configuration file remains a complete answer on a machine where
-// nobody exports anything.
+// Only the credentials: everything else a deployment varies is either a flag or
+// a line in the configuration file, and both of those are visible in a way an
+// environment variable is not. An unset variable changes nothing, and neither
+// does an empty one, so that a configuration file remains a complete answer on a
+// machine where nobody exports anything.
+//
+// The token is only noted here, and read by resolveCredential with the rest of
+// the credential, so that its value is never held as a string.
 func (cfg *AgentConfig) LoadEnv() {
 	if user, set := os.LookupEnv(EnvCamUser); set && user != "" {
 		cfg.CameraUser = user
@@ -196,6 +230,60 @@ func (cfg *AgentConfig) LoadEnv() {
 	if password, set := os.LookupEnv(EnvCamPassword); set && password != "" {
 		cfg.CameraPassword = password
 	}
+	if token, set := os.LookupEnv(EnvAgentToken); set && token != "" {
+		cfg.TokenFile, cfg.tokenInEnv = "", true
+	}
+}
+
+// readToken reads the token from where the configuration says, if it says, and
+// refuses an empty one or one that is not a token. It is read once, at start:
+// replacing it takes a restart.
+func (cfg *AgentConfig) readToken() error {
+	var raw, from string
+	switch {
+	case cfg.TokenFile != "":
+		content, err := readSmall(cfg.TokenFile, maxTokenSize)
+		if err != nil {
+			return fmt.Errorf("token file: %w", err)
+		}
+		raw, from = string(content), cfg.TokenFile
+	case cfg.tokenInEnv:
+		raw, from = os.Getenv(EnvAgentToken), EnvAgentToken
+	default:
+		return nil
+	}
+
+	// Trimmed of the whitespace around it, a file's final newline above all.
+	// Neither refusal carries the token.
+	token, err := utils.NewBearerToken(raw)
+	if err != nil {
+		return fmt.Errorf("token from %s: %w", from, err)
+	}
+	cfg.token, cfg.tokenFrom = token, from
+	return nil
+}
+
+// readSmall reads a file that is refused if it holds more than limit bytes.
+func readSmall(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		// Opened for reading, so a failed close loses nothing that was read.
+		if cerr := f.Close(); cerr != nil {
+			utils.Logger.Warn().Err(cerr).Str("path", path).Msg("close")
+		}
+	}()
+	content, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	if int64(len(content)) > limit {
+		return nil, fmt.Errorf("%s holds more than %d bytes, %w for a token",
+			path, limit, errkind.ErrNotValid)
+	}
+	return content, nil
 }
 
 // lan projects the configuration onto what the LAN agent needs. The agent has

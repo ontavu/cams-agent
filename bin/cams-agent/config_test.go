@@ -25,6 +25,17 @@ import (
 	"github.com/ontavu/cams-agent/lanagent"
 )
 
+// TestMain keeps the tests from the token of whoever runs them: one in the
+// environment would be read by every loadConfig here, and refused beside
+// --insecure or a certificate. The tests that want one set it themselves.
+func TestMain(m *testing.M) {
+	if err := os.Unsetenv(EnvAgentToken); err != nil {
+		fmt.Fprintf(os.Stderr, "unset %s: %v\n", EnvAgentToken, err)
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
+
 var encoded = `{
     "discover": ["eth.*", "enp.*", "!wl.*", "!lo"],
     "scan_period": 5,

@@ -5,8 +5,8 @@ run and configure it. The agent is deployed on each LAN, close to the cameras, a
 the contract of [cams-api] toward the hub.
 
 Its roles:
-* to carry the ONVIF credentials of the user's cameras, and the account they are
-  registered under;
+* to carry the ONVIF credentials of the user's cameras, and the credential the hub knows
+  the agent by;
 * to discover the devices, and to reach the ones the configuration names;
 * to pilot the local cameras;
 * to register the available streams in a hub;
@@ -30,16 +30,20 @@ On the LAN, to the cameras:
   nothing above `camagent/stream.go` knows which one was used.
 
 Toward the hub, [gRPC] on the contract of [cams-api]'s `hub.proto`, every call dialled by
-the agent, over TLS 1.3 with its certificate, to the proxy in front of the hub. The
-certificate's one DNS name is the account the cameras are registered under, which the
-proxy writes into every call; [the link to the hub](README.md#the-link-to-the-hub) says
-how it is configured, and the one dial both upstreams share is `bin/cams-agent/dial.go`.
+the agent, over TLS 1.3, to the proxy in front of the hub. Every call carries the token
+the hub issued the agent, as a bearer token; or, for an agent that opted for one, the
+connection carries its certificate. The proxy writes the account the agent acts for into
+every call, over anything the agent says: the person the token was issued for, whom the
+agent never knows and so never names, or the person the hub signed its certificate for --
+before hub v0.6, the certificate's one DNS name.
+[The link to the hub](README.md#the-link-to-the-hub) says how it is configured, and the
+one dial both upstreams share is `bin/cams-agent/dial.go`.
 
 | Call | Endpoint | What it carries |
 |---|---|---|
-| `Registrar.Register`, unary | `control` | one call per camera: its identifier and what it emits, again every `register_period` |
+| `Registrar.Register`, unary | `control` | one call per camera: its identifier and what it emits, again every `register_period`; a camera the hub refuses is skipped until the next |
 | `Controller.Control`, a stream the agent opens | `control` | `PLAY` and `STOP`, pushed down by the hub |
-| `Uploader.MediaUpload`, a client stream | `media` | one call per stream being uploaded: the SDP, then the raw RTP and RTCP packets |
+| `Uploader.MediaUpload`, a client stream | `media` | one call per stream being uploaded, with the camera's identifier in its metadata: the SDP, then the raw RTP and RTCP packets |
 
 The two endpoints are the `control` and `media` of the configuration, and through the
 proxy they are one address, the agents' port, `:6000`: the proxy routes each call by its
@@ -52,6 +56,14 @@ there they are not interchangeable -- the control plane answers `MediaUpload` wi
 so does each upload. Every stream on an HTTP/2 connection shares its flow-control window,
 so uploads held back by the hub's back pressure would freeze the control stream if they
 shared its connection.
+
+**An upload is reopened under a camera that still streams.** The proxy ends every upload
+after an hour, and the hub may end one. The media sink keeps the camera's last SDP, opens
+another upload at once, sends it that SDP and goes on with the frames; the hub starts its
+session afresh on it, from the next keyframe. It opens one a second at most, and drops
+and counts the frames in between. It opens none after the hub refused the agent's
+credential, which another upload would only send again: the camera stops, and the hub has
+to ask for it again.
 
 ## Which stream of a camera it takes
 
@@ -85,8 +97,8 @@ The internal agents:
 Each agent has a controller structure acting as a client, which owns the wire protocol
 of that agent. `main()` owns the upstream and LAN agents; the LAN agent owns the camera
 agents. A camera agent that stops
-on its own -- its upload to the hub broke, say -- is forgotten by the LAN agent, and the
-next rescan learns the camera again.
+on its own -- no upload could be opened for its stream, say -- is forgotten by the LAN
+agent, and the next rescan learns the camera again.
 
 The media takes another path. Each camera agent pushes its frames onto a data bus of its
 own, PUSH/PULL rather than REQ/REP, and at the other end a media sink in `bin/cams-agent`

@@ -71,6 +71,12 @@ type Agent struct {
 	// single serving goroutine, this is written by the reconnect loop and read
 	// by the bus handler, so it is atomic rather than plain.
 	up atomic.Bool
+
+	// refusals counts the connections in a row that the hub ended by refusing
+	// the agent's credential, which sets how long the next attempt waits. A
+	// registration the hub accepts sets it back to zero. Written by the
+	// registration loop and the reconnect loop, hence atomic.
+	refusals atomic.Uint32
 }
 
 // New builds the agent and binds its bus endpoint at bindURL.
@@ -126,22 +132,35 @@ func (us *Agent) Run(ctx context.Context) {
 }
 
 // runConnections retries the hub for as long as it is asked to.
+//
+// It pauses between attempts, not before the first one: there is no reason to
+// start a second late. The pause is the retry period, unless the hub ended the
+// connection by refusing the agent's credential: a revoked or mistyped token
+// stays refused however often it is sent, so each refusal in a row doubles the
+// pause, up to MaxRefusedRetry.
 func (us *Agent) runConnections(ctx context.Context) {
-	first := true
 	for ctx.Err() == nil {
-		if !first {
-			// Pause between attempts, not before the first one: there is no
-			// reason to start a second late.
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(us.cfg.retryPeriod()):
-			}
+		wait := us.cfg.retryPeriod()
+		if refusal := us.connectAndServe(ctx); refusal != nil {
+			wait = us.cfg.refusedRetry(us.refusals.Add(1))
+			// The one line an attempt refused this way logs: the calls that
+			// met the refusal leave it to this one.
+			utils.Logger.Error().Err(refusal).Dur("retry_in", wait).
+				Msg("the hub refused this agent's credential: most likely revoked, or mistyped")
 		}
-		first = false
 
-		us.connectAndServe(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
 	}
+}
+
+// refused says whether an error is the hub refusing the agent's credential,
+// rather than anything about one call or one camera.
+func refused(err error) bool {
+	return status.Code(err) == codes.Unauthenticated
 }
 
 // dispatch answers one request from the bus.
@@ -169,7 +188,11 @@ func (us *Agent) dispatch(_ context.Context, verb, arg string) (reply []byte, ex
 }
 
 // connectAndServe holds one connection to the hub for as long as it lasts.
-func (us *Agent) connectAndServe(ctx context.Context) {
+//
+// It returns the hub's refusal of the agent's credential when that is what
+// ended the connection, from whichever call met it first, and nil whatever else
+// did: the caller paces the next attempt by it, and logs it.
+func (us *Agent) connectAndServe(ctx context.Context) error {
 	utils.Logger.Trace().
 		Str("action", "restart").
 		Str("endpoint", us.cfg.ControlAddress).
@@ -178,7 +201,7 @@ func (us *Agent) connectAndServe(ctx context.Context) {
 	cnx, err := us.cfg.Dial(ctx, us.cfg.ControlAddress)
 	if err != nil {
 		utils.Logger.Error().Err(err).Str("action", "dial").Msg("up")
-		return
+		return nil
 	}
 	defer func() {
 		if cerr := cnx.Close(); cerr != nil {
@@ -201,8 +224,11 @@ func (us *Agent) connectAndServe(ctx context.Context) {
 
 	stream, err := us.openControl(streamCtx, pb.NewControllerClient(cnx))
 	if err != nil {
+		if refused(err) {
+			return err
+		}
 		utils.Logger.Warn().Err(err).Msg("upstream control open")
-		return
+		return nil
 	}
 
 	// The hub has accepted the stream. Note that gRPC dials and opens streams
@@ -215,25 +241,38 @@ func (us *Agent) connectAndServe(ctx context.Context) {
 	// reader used to hand its work to the registrar's goroutine through an
 	// unbuffered channel, which only meant that a slow command stalled the
 	// registrations as well.
+	//
+	// Each keeps a refusal of the credential rather than logging it, so that the
+	// attempt is logged once however many calls met it. Both are written before
+	// EnsembleRun returns, which joins the two, and read after.
+	var controlRefusal, registerRefusal error
 	swarm.EnsembleRun(ctx,
 		func(c context.Context) {
 			defer stopStream()
-			if err := us.readControl(c, stream); err != nil {
+			if err := us.readControl(c, stream); refused(err) {
+				controlRefusal = err
+			} else if err != nil {
 				utils.Logger.Warn().Err(err).Msg("upstream control error")
 			}
 		},
 		func(c context.Context) {
 			defer stopStream()
-			if err := us.runRegistrar(c, pb.NewRegistrarClient(cnx)); err != nil {
+			if err := us.runRegistrar(c, pb.NewRegistrarClient(cnx)); refused(err) {
+				registerRefusal = err
+			} else if err != nil {
 				utils.Logger.Warn().Err(err).Msg("upstream error")
 			}
 		})
+
+	if registerRefusal != nil {
+		return registerRefusal
+	}
+	return controlRefusal
 }
 
 // openControl asks the hub for the stream of commands.
 func (us *Agent) openControl(ctx context.Context, client pb.ControllerClient) (controlStream, error) {
-	ctx = wire.WithSession(
-		metadata.AppendToOutgoingContext(ctx, wire.KeyUser, us.cfg.User))
+	ctx = wire.WithSession(WithAccount(ctx, us.cfg.User))
 
 	stream, err := client.Control(ctx)
 	if err != nil {
@@ -329,8 +368,10 @@ func encodingToPB(enc camctrl.Encoding) pb.VideoEncoding {
 //
 // A LAN that cannot be asked costs this round and nothing more: the answer is
 // expected to be there again by the next one, and dropping the hub connection
-// over it would help nobody. A hub that refuses a registration is another
-// matter, and ends the connection so that it is dialled afresh.
+// over it would help nobody. So does a camera the hub refuses for reasons of
+// its own -- see cameraRefusal -- which is skipped until the next round while
+// the others are registered. Any other refusal is the connection's, and ends it
+// so that it is dialled afresh.
 func (us *Agent) registerAll(ctx context.Context, client registrar) error {
 	camIDs, err := us.lan.List()
 	if err != nil {
@@ -338,11 +379,9 @@ func (us *Agent) registerAll(ctx context.Context, client registrar) error {
 		return nil
 	}
 
-	// WithSession wraps the block rather than preceding it: NewOutgoingContext
-	// replaces whatever metadata the context already carried.
-	ctx = wire.WithSession(metadata.NewOutgoingContext(ctx, metadata.New(map[string]string{
-		wire.KeyUser: us.cfg.User,
-	})))
+	// A block of its own, whatever the context carried: NewOutgoingContext
+	// replaces it, and WithAccount and WithSession append to the new one.
+	ctx = wire.WithSession(WithAccount(metadata.NewOutgoingContext(ctx, metadata.MD{}), us.cfg.User))
 
 	for _, camID := range camIDs {
 		inReq := pb.RegisterRequest{
@@ -372,33 +411,53 @@ func (us *Agent) registerAll(ctx context.Context, client registrar) error {
 		// reader is parked on its own stream at the same time, the whole
 		// connection never returns and the agent reports its link as up
 		// forever. The configured timeout used to be dropped on the way in.
-		if err := func() error {
+		err := func() error {
 			callCtx, cancel := context.WithTimeout(ctx, us.cfg.requestTimeout())
 			defer cancel()
 			_, err := client.Register(callCtx, &inReq)
 			return err
-		}(); err != nil {
-			return fmt.Errorf("register: %w%s", err, registrationHint(err, us.cfg.User))
+		}()
+		if err == nil {
+			us.refusals.Store(0)
+			continue
 		}
+		if hint, ok := cameraRefusal(err, us.cfg.User); ok {
+			utils.Logger.Warn().Err(err).Str("cam", camID).Str("hint", hint).
+				Msg("the hub refused this camera; skipped until the next round")
+			continue
+		}
+		return fmt.Errorf("register: %w", err)
 	}
 	return nil
 }
 
-// registrationHint says what a refused registration most likely means, for the
-// two refusals an agent can do something about.
+// cameraRefusal says what a registration the hub refused for that one camera
+// means, and whether the refusal is that camera's: the hub's answer about one
+// camera says nothing of the others, nor of the connection.
 //
-// The hub knows an agent by the account of its certificate, which the proxy in
-// front of it writes into every call, and requires each registration's body to
-// name the same one. The agent takes its account from that same certificate, so
-// the two disagree only when something between them was changed by hand.
-func registrationHint(err error, user string) string {
+// Any other refusal is the connection's. Unauthenticated above all: the hub
+// refused the agent's credential, which no camera can be registered without.
+func cameraRefusal(err error, account string) (hint string, ok bool) {
 	switch status.Code(err) {
+	case codes.FailedPrecondition:
+		return "the camera is bound to another agent of the same person: " +
+			"release it on the hub to move it to this one", true
+	case codes.ResourceExhausted:
+		return "the person this agent acts for has as many cameras as they may", true
+	case codes.InvalidArgument:
+		return "the hub cannot accept the camera's identifier, or what it says the camera emits", true
 	case codes.PermissionDenied:
-		return fmt.Sprintf(" (the hub knows this agent by another account than %q:"+
-			" the account is the DNS name of its certificate)", user)
-	case codes.Unauthenticated:
-		return " (the hub did not accept this agent's certificate)"
+		// A hub before v0.6, which knows an agent by the account of its
+		// certificate, written by the proxy into every call, and requires each
+		// registration's body to name the same one. The agent takes its account
+		// from that same certificate, so the two disagree only when something
+		// between them was changed by hand.
+		if account != "" {
+			return fmt.Sprintf("the hub knows this agent by another account than %q: "+
+				"the account is the DNS name of its certificate", account), true
+		}
+		return "the hub does not let this agent register this camera", true
 	default:
-		return ""
+		return "", false
 	}
 }

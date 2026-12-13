@@ -116,7 +116,7 @@ func TestCameraBundle_ReleasesBothEndpointsWhenItStops(t *testing.T) {
 			camID := fmt.Sprintf("urn:uuid:bundle-%d-%d", i, time.Now().UnixNano())
 			cfg := DefaultConfig()
 			cfg.UpstreamMedia.Address = closedAddress(t)
-			dial, err := newDialer(TLSConfig{}, true)
+			dial, err := newDialer(TLSConfig{}, nil, true)
 			if err != nil {
 				t.Fatalf("newDialer: %v", err)
 			}

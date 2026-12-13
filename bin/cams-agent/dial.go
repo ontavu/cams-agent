@@ -30,8 +30,8 @@ import (
 )
 
 // newDialer builds the one dial this process makes towards the hub, which both
-// upstreams share: TLS with the agent's certificate, or cleartext when asked for
-// by name.
+// upstreams share: TLS with the agent's token on every call, or with its
+// certificate; or cleartext, when asked for by name.
 //
 // The dial is shared, never a connection: each call returns a connection of its
 // own, and the control stream and every upload keep theirs. Every stream on a
@@ -40,9 +40,15 @@ import (
 //
 // The files are read here, once, so that a key that cannot be read stops the
 // agent when it starts rather than failing every reconnection after it. Rotating
-// the certificate takes a restart.
-func newDialer(cfg TLSConfig, insecure bool) (upagent.Dialer, error) {
+// the certificate takes a restart, and so does replacing the token, which
+// loadConfig read.
+func newDialer(cfg TLSConfig, token *utils.BearerToken, insecure bool) (upagent.Dialer, error) {
 	if insecure {
+		// gRPC would refuse to dial with it, since the token requires transport
+		// security; this says why, and says it at start-up.
+		if token != nil {
+			return nil, errTokenInCleartext
+		}
 		return func(ctx context.Context, endpoint string) (*grpc.ClientConn, error) {
 			return utils.DialInsecure(ctx, endpoint, wire.DialOptions()...)
 		}, nil
@@ -58,22 +64,59 @@ func newDialer(cfg TLSConfig, insecure bool) (upagent.Dialer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("TLS: %w", err)
 	}
+	// The token goes on every call of every connection: the registrations, the
+	// control stream and each upload. It checks, on each, that the connection is
+	// private before it is attached.
+	opts := wire.DialOptions()
+	if token != nil {
+		opts = append(opts, grpc.WithPerRPCCredentials(token))
+	}
 	return func(ctx context.Context, endpoint string) (*grpc.ClientConn, error) {
-		return utils.DialTLS(ctx, endpoint, creds, wire.DialOptions()...)
+		return utils.DialTLS(ctx, endpoint, creds, opts...)
 	}, nil
 }
 
-// resolveAccount settles which account the cameras are registered under, and
-// refuses a transport that cannot carry it.
+// errTokenInCleartext is a token beside --insecure, which would send it in
+// cleartext.
+var errTokenInCleartext = fmt.Errorf("a token beside --insecure %w: it would travel in "+
+	"cleartext, readable by anyone on the way; --insecure is for a hub with no proxy, "+
+	"which takes no token", errkind.ErrNotValid)
+
+// errNoCredential is an agent given no way to prove who it is: the first thing
+// somebody installing one meets, so it says what to do.
+var errNoCredential = fmt.Errorf("a credential for the hub %w: add this agent on the hub's "+
+	"page, under My agents, or with 'cams-hub-cli agents add', and give the token it shows "+
+	"with --token-file or %s; or give a certificate the hub signed with --tls-cert and "+
+	"--tls-key; --insecure is for a hub with no proxy in front of it, in development",
+	errkind.ErrNotFound, EnvAgentToken)
+
+// resolveCredential settles how the agent proves who it is to the hub, and so
+// which account, if any, it names; and refuses what cannot work.
 //
-// Over TLS the hub knows the agent by its certificate and by nothing else: the
-// proxy in front of the hub writes the certificate's account into every call,
-// over whatever the agent sent, and the hub refuses a registration whose body
-// names another. So the account is read from the certificate, and a user
-// configured otherwise is refused here, at start-up, rather than by every
-// registration afterwards.
-func (cfg *AgentConfig) resolveAccount(insecure bool) error {
-	if insecure {
+// A token is the default. The hub issued it to one agent of one person, and the
+// proxy in front of the hub asks the hub whose it is and writes that person into
+// every call, over whatever the agent sent. So the agent names no account, and a
+// user configured beside a token is refused here, at start-up.
+//
+// A certificate is the opt-in, and how a hub before v0.6 knows an agent: by the
+// account of its one DNS name, which the proxy writes into every call and the hub
+// requires each registration's body to repeat. So the account is read from the
+// certificate, and a user configured otherwise is refused here rather than by
+// every registration afterwards.
+//
+// The agent has one or the other, never both: the hub knows an agent by one
+// credential.
+func (cfg *AgentConfig) resolveCredential(insecure bool) error {
+	if err := cfg.readToken(); err != nil {
+		return err
+	}
+	certificate := cfg.TLS.Cert != "" || cfg.TLS.Key != ""
+
+	switch {
+	case insecure:
+		if cfg.token != nil {
+			return errTokenInCleartext
+		}
 		if cfg.TLS != (TLSConfig{}) {
 			return fmt.Errorf("--insecure beside TLS settings %w: it dials in cleartext, "+
 				"so choose one", errkind.ErrNotValid)
@@ -82,11 +125,29 @@ func (cfg *AgentConfig) resolveAccount(insecure bool) error {
 			cfg.User = InsecureUser
 		}
 		return nil
+
+	case cfg.token != nil && certificate:
+		return fmt.Errorf("a token beside a certificate %w: the hub knows an agent by one "+
+			"credential, so choose one", errkind.ErrNotValid)
+
+	case cfg.token != nil:
+		if cfg.User != "" {
+			return fmt.Errorf("user %q beside a token %w: the hub knows whose cameras these "+
+				"are by the token, so name no account", cfg.User, errkind.ErrNotValid)
+		}
+		return nil
+
+	case !certificate:
+		return errNoCredential
 	}
 
-	if cfg.TLS.Cert == "" || cfg.TLS.Key == "" {
-		return fmt.Errorf("a client certificate %w: the hub requires one; give --tls-cert and "+
-			"--tls-key, or --insecure for a hub with no proxy in front of it", errkind.ErrNotFound)
+	switch {
+	case cfg.TLS.Key == "":
+		return fmt.Errorf("the certificate's key %w: give --tls-key beside --tls-cert",
+			errkind.ErrNotFound)
+	case cfg.TLS.Cert == "":
+		return fmt.Errorf("the key's certificate %w: give --tls-cert beside --tls-key",
+			errkind.ErrNotFound)
 	}
 	account, err := accountOf(cfg.TLS.Cert)
 	if err != nil {

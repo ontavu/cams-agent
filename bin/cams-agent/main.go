@@ -50,7 +50,7 @@ func main() {
 			if err != nil {
 				return err
 			}
-			dial, err := newDialer(cfg.TLS, flags.insecure)
+			dial, err := newDialer(cfg.TLS, cfg.token, flags.insecure)
 			if err != nil {
 				return err
 			}
@@ -85,8 +85,8 @@ func main() {
 	cmd.Flags().StringVarP(&flags.config, "config", "f", "",
 		"JSON configuration file; every field it omits keeps its default")
 	cmd.Flags().StringVarP(&flags.user, "user", "u", "",
-		"the account these cameras are registered under; over TLS, the certificate's, "+
-			"and another is refused")
+		"the account these cameras are registered under, with --insecure; with a certificate "+
+			"it can only repeat the certificate's, and with a token it is refused")
 	cmd.Flags().StringVar(&flags.control, "control", "",
 		"the hub's endpoint for agents, host:port: the registrations, the Play/Stop commands, "+
 			"and the uploads unless --media names another (default "+DefaultControlAddr+")")
@@ -94,18 +94,24 @@ func main() {
 		"the hub's endpoint for the uploads, host:port (default the --control address; "+
 			DefaultInsecureMediaAddr+" with --insecure, where the hub has no proxy)")
 
-	// Paths, never the content: a key on a command line is visible in ps.
+	// Paths, never the content: a token or a key on a command line is visible
+	// in ps.
+	cmd.Flags().StringVar(&flags.tokenFile, "token-file", "",
+		"file holding the token the hub issued this agent, which you get by adding it on the "+
+			"hub's page, under My agents, or with 'cams-hub-cli agents add'; "+
+			EnvAgentToken+" gives the token itself instead")
 	cmd.Flags().StringVar(&flags.tls.CA, "tls-ca", "",
 		"PEM file of the authority the hub's certificate must chain to; the system's when empty")
 	cmd.Flags().StringVar(&flags.tls.Cert, "tls-cert", "",
-		"PEM file of this agent's certificate, whose one DNS name is its account")
+		"PEM file of this agent's certificate, in place of a token: one the hub signed, "+
+			"from a request made with the agent's own key")
 	cmd.Flags().StringVar(&flags.tls.Key, "tls-key", "",
-		"PEM file of this agent's private key")
+		"PEM file of the private key of --tls-cert")
 	cmd.Flags().StringVar(&flags.tls.ServerName, "tls-server-name", "",
 		"the name the hub's certificate must carry, when it is not the endpoints' host")
 	cmd.Flags().BoolVar(&flags.insecure, "insecure", false,
-		"dial the hub in cleartext, with no certificate: only for a hub with no proxy in "+
-			"front of it, on a network you trust")
+		"dial the hub in cleartext, with no token and no certificate: only for a hub with no "+
+			"proxy in front of it, on a network you trust")
 
 	if err := cmd.Execute(); err != nil {
 		utils.Logger.Fatal().Err(err).Str("action", "aborting").Msg("agent")
@@ -117,9 +123,9 @@ func main() {
 // agentFlags is what the command line says. An empty string is a flag that was
 // not given, and changes nothing.
 type agentFlags struct {
-	config, user, control, media string
-	tls                          TLSConfig
-	insecure                     bool
+	config, user, control, media, tokenFile string
+	tls                                     TLSConfig
+	insecure                                bool
 }
 
 // loadConfig resolves the configuration from the four places it can come from,
@@ -128,9 +134,10 @@ type agentFlags struct {
 // credential -- the environment and the file -- are the two a command line does
 // not expose.
 //
-// The account is settled last, once every source has spoken: see
-// resolveAccount. --insecure is a flag and nothing else, so that cleartext is
-// always asked for on the command line, where it can be seen.
+// The credential is settled last, once every source has spoken: see
+// resolveCredential, which reads the token and settles the account.
+// --insecure is a flag and nothing else, so that cleartext is always asked for
+// on the command line, where it can be seen.
 func loadConfig(flags agentFlags) (AgentConfig, error) {
 	cfg := DefaultConfig()
 
@@ -150,6 +157,9 @@ func loadConfig(flags agentFlags) (AgentConfig, error) {
 	}
 	if flags.media != "" {
 		cfg.UpstreamMedia.Address = flags.media
+	}
+	if flags.tokenFile != "" {
+		cfg.TokenFile, cfg.tokenInEnv = flags.tokenFile, false
 	}
 	for _, f := range []struct {
 		to   *string
@@ -184,7 +194,7 @@ func loadConfig(flags agentFlags) (AgentConfig, error) {
 			cfg.UpstreamControl.Address)
 	}
 
-	if err := cfg.resolveAccount(flags.insecure); err != nil {
+	if err := cfg.resolveCredential(flags.insecure); err != nil {
 		return cfg, err
 	}
 	return cfg, nil
@@ -308,7 +318,16 @@ func runAgent(ctx context.Context, cfg AgentConfig, dial upagent.Dialer) error {
 		return fmt.Errorf("upstream agent: %w", err)
 	}
 
-	utils.Logger.Info().Str("action", "starting").Str("account", cfg.User).Msg("agent")
+	// Which credential, and where the token came from when it is one: the
+	// environment beats the configuration file, and a flag beats both. Never
+	// the token itself.
+	start := utils.Logger.Info().Str("action", "starting")
+	if cfg.token != nil {
+		start = start.Str("credential", "token").Str("token_from", cfg.tokenFrom)
+	} else {
+		start = start.Str("account", cfg.User)
+	}
+	start.Msg("agent")
 
 	swarm.EnsembleRun(ctx, upstream.Run, lan.Run)
 

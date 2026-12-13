@@ -20,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +36,7 @@ import (
 	"github.com/ontavu/cams-api/wire"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
@@ -122,7 +125,13 @@ type fakeRegistrar struct {
 	users      []string
 	sessions   []string
 	requests   []*pb.RegisterRequest
-	err        error
+
+	// accounts is the user metadata of each call, nil where it had none.
+	accounts [][]string
+
+	// err answers every call, and errFor the call for one camera.
+	err    error
+	errFor map[string]error
 }
 
 func (f *fakeRegistrar) Register(ctx context.Context, in *pb.RegisterRequest, _ ...grpc.CallOption) (*pb.None, error) {
@@ -130,11 +139,16 @@ func (f *fakeRegistrar) Register(ctx context.Context, in *pb.RegisterRequest, _ 
 	// a property of the call, not of its outcome.
 	if md, ok := metadata.FromOutgoingContext(ctx); ok {
 		f.sessions = append(f.sessions, strings.Join(md.Get(wire.KeySession), ","))
+		f.accounts = append(f.accounts, md[wire.KeyUser])
 	} else {
 		f.sessions = append(f.sessions, "")
+		f.accounts = append(f.accounts, nil)
 	}
 	if f.err != nil {
 		return nil, f.err
+	}
+	if err := f.errFor[in.Id.Stream]; err != nil {
+		return nil, err
 	}
 	f.registered = append(f.registered, in.Id.Stream)
 	f.users = append(f.users, in.Id.User)
@@ -690,31 +704,288 @@ func TestNew_RefusesAConfigWithoutADialer(t *testing.T) {
 	}
 }
 
-// A refusal the agent can act on says what it means; any other is left alone.
-func TestRegisterAll_HintsAtTheAccount(t *testing.T) {
+// ---------- refusals ----------
+
+// What each refusal of one camera means, and that it is that camera's; any
+// other refusal is the connection's.
+func TestCameraRefusal(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		err  error
-		want string
+		name    string
+		err     error
+		account string
+		want    string
 	}{
-		{"another account", status.Error(codes.PermissionDenied, "registration for \"a\" from \"b\""),
-			"the DNS name of its certificate"},
-		{"no certificate", status.Error(codes.Unauthenticated, "no client certificate"),
-			"did not accept this agent's certificate"},
-		{"anything else", status.Error(codes.Unavailable, "down"), ""},
+		{"bound to another agent", status.Error(codes.FailedPrecondition, "bound"), "",
+			"release it on the hub"},
+		{"the cap reached", status.Error(codes.ResourceExhausted, "cap"), "", "as many cameras"},
+		{"an identifier refused", status.Error(codes.InvalidArgument, "bad id"), "", "identifier"},
+		{"another account, before v0.6", status.Error(codes.PermissionDenied, `for "a" from "b"`),
+			"someone", `"someone": the account is the DNS name of its certificate`},
+		{"refused, with a token", status.Error(codes.PermissionDenied, "no"), "", "this camera"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hint, ok := cameraRefusal(tc.err, tc.account)
+			if !ok || !strings.Contains(hint, tc.want) {
+				t.Fatalf("cameraRefusal() = %q, %v, want a hint containing %q", hint, ok, tc.want)
+			}
+		})
+	}
+
+	for _, err := range []error{
+		status.Error(codes.Unauthenticated, "revoked"),
+		status.Error(codes.Unavailable, "down"),
+		status.Error(codes.DeadlineExceeded, "slow"),
+		errors.New("not a status"),
+	} {
+		if hint, ok := cameraRefusal(err, "someone"); ok {
+			t.Fatalf("cameraRefusal(%v) = %q, true: one camera's", err, hint)
+		}
+	}
+}
+
+// One camera's refusal costs that camera this round, and nothing else: the
+// others are registered, and the connection stays up.
+func TestRegisterAll_ARefusedCameraIsSkipped(t *testing.T) {
+	us := newAgent(t, &fakeLan{ids: []string{"bound", "ok-1", "capped", "invalid", "denied", "ok-2"}})
+
+	reg := &fakeRegistrar{errFor: map[string]error{
+		"bound":   status.Error(codes.FailedPrecondition, "bound to another agent"),
+		"capped":  status.Error(codes.ResourceExhausted, "cap reached"),
+		"invalid": status.Error(codes.InvalidArgument, "bad identifier"),
+		"denied":  status.Error(codes.PermissionDenied, "another account"),
+	}}
+	if err := us.registerAll(context.Background(), reg); err != nil {
+		t.Fatalf("registerAll() = %v, want the connection kept", err)
+	}
+	if !slices.Equal(reg.registered, []string{"ok-1", "ok-2"}) {
+		t.Fatalf("registered %v, want [ok-1 ok-2]", reg.registered)
+	}
+}
+
+// Any other refusal ends the connection, at the camera it came with.
+func TestRegisterAll_OtherRefusalsEndTheConnection(t *testing.T) {
+	for _, refusal := range []error{
+		status.Error(codes.Unauthenticated, "revoked"),
+		status.Error(codes.Unavailable, "down"),
+		errors.New("hub is unwell"),
+	} {
+		t.Run(status.Code(refusal).String(), func(t *testing.T) {
+			us := newAgent(t, &fakeLan{ids: []string{"ok-1", "refused", "ok-2"}})
+			reg := &fakeRegistrar{errFor: map[string]error{"refused": refusal}}
+
+			err := us.registerAll(context.Background(), reg)
+			if status.Code(err) != status.Code(refusal) {
+				t.Fatalf("registerAll() = %v, want the hub's code %v kept", err, status.Code(refusal))
+			}
+			if !slices.Equal(reg.registered, []string{"ok-1"}) {
+				t.Fatalf("registered %v, want [ok-1] and nothing after the refusal", reg.registered)
+			}
+		})
+	}
+}
+
+// The backoff after a refused credential ends once a registration succeeds, and
+// only then.
+func TestRegisterAll_AnAcceptedRegistrationEndsTheBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		reg     *fakeRegistrar
+		wantErr bool
+		want    uint32
+	}{
+		{"accepted", &fakeRegistrar{}, false, 0},
+		{"refused for the camera", &fakeRegistrar{err: status.Error(codes.ResourceExhausted, "cap")}, false, 3},
+		{"refused for the connection", &fakeRegistrar{err: status.Error(codes.Unavailable, "down")}, true, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			us := newAgent(t, &fakeLan{ids: []string{"cam"}})
-			err := us.registerAll(context.Background(), &fakeRegistrar{err: tc.err})
-			if status.Code(err) != status.Code(tc.err) {
-				t.Fatalf("registerAll() = %v, want the hub's code %v kept", err, status.Code(tc.err))
+			us.refusals.Store(3)
+			if err := us.registerAll(context.Background(), tc.reg); (err != nil) != tc.wantErr {
+				t.Fatalf("registerAll() = %v, want an error: %v", err, tc.wantErr)
 			}
-			if tc.want != "" && !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("registerAll() = %v, want a hint containing %q", err, tc.want)
-			}
-			if tc.want == "" && strings.Contains(err.Error(), "(the hub") {
-				t.Fatalf("registerAll() = %v, hints where it has nothing to say", err)
+			if got := us.refusals.Load(); got != tc.want {
+				t.Fatalf("%d refusals in a row after the round, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+// ---------- the account ----------
+
+// With a token the agent names no account: no user metadata, not even an empty
+// one, and no account in the registration's body.
+func TestRegisterAll_WithATokenNamesNoAccount(t *testing.T) {
+	us, err := New(Config{Dial: refuseDial}, &fakeLan{ids: []string{"cam-a"}}, testURL(t))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := us.Close(); err != nil {
+			t.Errorf("agent close: %v", err)
+		}
+	})
+
+	reg := &fakeRegistrar{}
+	if err := us.registerAll(context.Background(), reg); err != nil {
+		t.Fatalf("registerAll: %v", err)
+	}
+	if len(reg.accounts) != 1 || reg.accounts[0] != nil {
+		t.Fatalf("the registration carried user metadata %q", reg.accounts)
+	}
+	if len(reg.users) != 1 || reg.users[0] != "" {
+		t.Fatalf("the registration's body named account %q", reg.users)
+	}
+	if reg.sessions[0] != wire.SessionID {
+		t.Fatalf("the registration lost its session: %q", reg.sessions[0])
+	}
+}
+
+// recordingController is the hub's Controller, as far as openControl uses it.
+type recordingController struct{ md metadata.MD }
+
+func (c *recordingController) Control(ctx context.Context, _ ...grpc.CallOption) (pb.Controller_ControlClient, error) {
+	c.md, _ = metadata.FromOutgoingContext(ctx)
+	return nil, errors.New("recorded")
+}
+
+// The control stream names the account where the agent has one, and none
+// with a token.
+func TestOpenControl_NamesTheAccountOnlyWhenThereIsOne(t *testing.T) {
+	for _, account := range []string{"", "someone"} {
+		us := &Agent{cfg: Config{User: account}}
+		client := &recordingController{}
+		if _, err := us.openControl(context.Background(), client); err == nil {
+			t.Fatal("openControl hid the call's failure")
+		}
+		got, named := client.md[wire.KeyUser]
+		if account == "" && named {
+			t.Fatalf("with no account, the control stream named %q", got)
+		}
+		if account != "" && !slices.Equal(got, []string{account}) {
+			t.Fatalf("the control stream named %q, want %q", got, account)
+		}
+		if len(client.md.Get(wire.KeySession)) != 1 {
+			t.Fatalf("the control stream carried no session: %v", client.md)
+		}
+	}
+}
+
+// ---------- a refused credential, through a real call ----------
+
+// refusingHub is a hub that answers each call as a test says.
+type refusingHub struct {
+	pb.UnimplementedRegistrarServer
+	pb.UnimplementedControllerServer
+
+	register error // nil accepts
+	control  error // nil holds the stream until the caller ends it
+}
+
+func (h *refusingHub) Register(context.Context, *pb.RegisterRequest) (*pb.None, error) {
+	if h.register != nil {
+		return nil, h.register
+	}
+	return &pb.None{}, nil
+}
+
+func (h *refusingHub) Control(stream pb.Controller_ControlServer) error {
+	if h.control != nil {
+		return h.control
+	}
+	<-stream.Context().Done()
+	return nil
+}
+
+// serveRefusing serves hub in cleartext on a loopback port, and returns a
+// dialer that reaches it whatever the endpoint, counting its dials.
+func serveRefusing(t *testing.T, hub *refusingHub) (Dialer, *atomic.Int32) {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	pb.RegisterRegistrarServer(srv, hub)
+	pb.RegisterControllerServer(srv, hub)
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(lis) }()
+	t.Cleanup(func() {
+		srv.Stop()
+		if err := <-served; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	})
+
+	var dials atomic.Int32
+	return func(ctx context.Context, _ string) (*grpc.ClientConn, error) {
+		dials.Add(1)
+		return grpc.DialContext(ctx, lis.Addr().String(),
+			grpc.WithTransportCredentials(insecure.NewCredentials()))
+	}, &dials
+}
+
+func newDialingAgent(t *testing.T, dial Dialer, retry time.Duration) *Agent {
+	t.Helper()
+	us, err := New(Config{Dial: dial, RetryPeriod: retry, RegisterPeriod: time.Hour},
+		&fakeLan{ids: []string{"cam"}}, testURL(t))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := us.Close(); err != nil {
+			t.Errorf("agent close: %v", err)
+		}
+	})
+	return us
+}
+
+// Unauthenticated, from whichever call meets it, ends the connection, and is
+// what connectAndServe reports; nothing else is.
+func TestConnectAndServe_ReportsARefusedCredential(t *testing.T) {
+	revoked := status.Error(codes.Unauthenticated, "revoked")
+	for _, tc := range []struct {
+		name    string
+		hub     *refusingHub
+		refused bool
+	}{
+		{"the registration refused", &refusingHub{register: revoked}, true},
+		{"the control stream refused", &refusingHub{control: revoked}, true},
+		{"the hub unavailable", &refusingHub{register: status.Error(codes.Unavailable, "down")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dial, _ := serveRefusing(t, tc.hub)
+			us := newDialingAgent(t, dial, time.Second)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			refusal := us.connectAndServe(ctx)
+			if ctx.Err() != nil {
+				t.Fatal("the connection outlived what ended it")
+			}
+			if got := status.Code(refusal) == codes.Unauthenticated; got != tc.refused || (refusal != nil) != tc.refused {
+				t.Fatalf("connectAndServe() = %v, want a refusal: %v", refusal, tc.refused)
+			}
+		})
+	}
+}
+
+// Refused again and again, the agent dials less and less often: each refusal
+// doubles the pause, where a hub that is merely down is dialled every retry
+// period.
+func TestRunConnections_BacksOffWhileRefused(t *testing.T) {
+	dial, dials := serveRefusing(t, &refusingHub{register: status.Error(codes.Unauthenticated, "revoked")})
+	us := newDialingAgent(t, dial, 10*time.Millisecond)
+
+	// Pauses of 10, 20, 40, 80 and 160ms fit in 400: six dials. Without the
+	// backoff, forty would.
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	us.runConnections(ctx)
+
+	if got := dials.Load(); got < 2 || got > 7 {
+		t.Fatalf("%d dials in 400ms, want about six", got)
+	}
+	if us.refusals.Load() == 0 {
+		t.Fatal("no refusal was counted")
 	}
 }
