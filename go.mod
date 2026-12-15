@@ -6,7 +6,7 @@ require (
 	github.com/bluenviron/gortsplib/v5 v5.6.4
 	github.com/jfsmig/go-bags v0.3.0
 	github.com/ontavu/cams-api v1.4.1
-	github.com/ontavu/cams-go-utils v0.6.0
+	github.com/ontavu/cams-go-utils v0.6.1
 	github.com/ontavu/go-swarm v0.1.0
 	github.com/ontavu/go-wsd/v2 v2.0.0
 	github.com/ontavu/onvif/v2 v2.0.2
