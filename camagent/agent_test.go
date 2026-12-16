@@ -538,3 +538,25 @@ func TestMedia_RememberedAfterAPlay(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// A camera agent is named by the key its camera is registered under, when it
+// is given one: its log is then read beside the LAN agent's and the upload's,
+// which know the camera by nothing else.
+func TestAgent_NamedByTheKeyItIsGiven(t *testing.T) {
+	appliance := &fakeAppliance{uuid: "urn:uuid:named-by-key", uri: "rtsp://127.0.0.1:1/x"}
+
+	agent, err := camagent.New(appliance, "inproc://cams/test/named-by-key", mediaEndpoint(t),
+		camagent.WithKey("named-by-key"))
+	if err != nil {
+		t.Fatalf("camagent.New: %v", err)
+	}
+	defer func() {
+		if err := agent.Close(); err != nil {
+			t.Errorf("agent close: %v", err)
+		}
+	}()
+
+	if got := agent.ID(); got != "named-by-key" {
+		t.Fatalf("ID = %q, want the key", got)
+	}
+}

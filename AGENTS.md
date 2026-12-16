@@ -124,6 +124,26 @@ they are owned and what crosses between them. The rules for changing them, over 
    calls another one wants the longer timeout, so the inner hop expires first and the
    failure is reported where it happened.
 
+## A camera's key is for good
+
+[ARCHITECTURE.md](ARCHITECTURE.md#which-name-a-camera-gets) says how `cameraKey` makes,
+of what a device reports, the key its camera is registered under. **What it answers for
+an identifier it never answers otherwise, in any release.** The key is the camera's
+identity at the hub: a camera whose key moved comes back as another one, bound to no
+agent, with no archive, shared with nobody, and the one it was stays behind.
+
+* `lanagent/key_test.go` holds the vectors. One is added for a format met in the field,
+  and none is changed or removed: a change that needs one edited is a change of every
+  such camera's identity, and wants a migration at the hub, not a new expectation.
+* **The hub's rule is copied, not imported**, since the hub is proprietary and nothing
+  here may link it: `safeKey`, and the test's own copy of cams-hub's `go/view/names`,
+  `SafeStreamID`. A rule the hub loosens is loosened here at leisure; one it tightens is
+  tightened here first.
+* **One key, everywhere.** The LAN agent hands the key to the factory that builds the
+  camera, and the registration, the upload, the buses and every log name the camera by
+  it. `appliance.GetUUID()` is the device's word, for ONVIF and for the one log line
+  that sets it beside the key.
+
 ## Go engineering rules
 
 These are requirements, not preferences. They follow from what the code is: a

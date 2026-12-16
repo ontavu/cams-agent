@@ -63,12 +63,16 @@ cams-agent --control <hub>:6000 --token-file agent.token  # 127.0.0.1:6000 by de
 cams-agent-cli cam play <host[:port]>                     # record a camera, with no hub
 ```
 
-The agent registers each camera under an identifier it logs as the `key` of each device
-it adds, beside its `endpoint`; the `uuid` of a [configured camera](#configuration) sets
-it. The hub files the camera under the account the agent acts for, which it knows by
+The agent registers each camera under a key of its own making, which it logs as the
+`key` of each device it adds, beside its `endpoint` and what the device calls itself,
+`reported`. The key is the device's identifier made into something the hub takes --
+`urn:uuid:0000…-EC71DB76E907` is registered as `0000…-ec71db76e907` -- and stays the
+same for as long as the device reports the same thing:
+[ARCHITECTURE.md](ARCHITECTURE.md#which-name-a-camera-gets) says how. The `uuid` of a
+[configured camera](#configuration) sets it instead. The hub files the camera under the account the agent acts for, which it knows by
 [the agent's credential](#the-link-to-the-hub): the person its token was issued for,
 whom the agent never knows, or the person its certificate was signed for. That account and the
-camera's identifier are what a stream is asked for by, with
+camera's key are what a stream is asked for by, with
 `cams-hub-cli play <user> <camera>`. The hub reaches an agent only through the control
 stream the agent opened, so nothing is asked of it until that stream is up.
 
@@ -217,10 +221,12 @@ under one `uuid`, stop the agent at start-up. For each:
 
 * `address` is the host, or `host:port` when its ONVIF service is not on port 80. Not a
   URL: the device service is reached at `http://<address>/onvif/device_service`.
-* `uuid` is the identifier the camera is registered under, the `<camera>` of
-  `cams-hub-cli play`. Left out, the device is asked for its endpoint reference (`urn:uuid:...`),
-  which is the identifier discovery would have reported; a camera that cannot answer that
-  needs it set.
+* `uuid` is the key the camera is registered under, as written, the `<camera>` of
+  `cams-hub-cli play`: 128 characters at most, of `A-Z a-z 0-9 . _ -`, and neither `.`
+  nor `..`, since the hub takes nothing else. Any other stops the agent at start-up, a
+  device's `urn:uuid:...` included: write what follows the prefix. Left out, the device is
+  asked for its endpoint reference, which is the identifier discovery would have
+  reported, and the key is made of it; a camera that cannot answer that needs it set.
 * `user` and `password` replace the agent's ONVIF credentials for that camera, each on
   its own.
 

@@ -86,6 +86,13 @@ func NoRetry() Option {
 	return func(cam *Agent) { cam.flagRetry = false }
 }
 
+// WithKey names the agent by the key its camera is registered under, in place
+// of what the device calls itself: its log is then read beside those of the
+// LAN agent and of the upload, which know the camera by its key alone.
+func WithKey(key string) Option {
+	return func(cam *Agent) { cam.id = key }
+}
+
 // WithCredentials supplies the ONVIF credentials, which are also the RTSP ones.
 //
 // Without them the stream URL goes out as the camera published it, which works

@@ -41,9 +41,9 @@ one dial both upstreams share is `bin/cams-agent/dial.go`.
 
 | Call | Endpoint | What it carries |
 |---|---|---|
-| `Registrar.Register`, unary | `control` | one call per camera: its identifier and what it emits, again every `register_period`; a camera the hub refuses is skipped until the next |
+| `Registrar.Register`, unary | `control` | one call per camera: [its key](#which-name-a-camera-gets) and what it emits, again every `register_period`; a camera the hub refuses is skipped until the next |
 | `Controller.Control`, a stream the agent opens | `control` | `PLAY` and `STOP`, pushed down by the hub |
-| `Uploader.MediaUpload`, a client stream | `media` | one call per stream being uploaded, with the camera's identifier in its metadata: the SDP, then the raw RTP and RTCP packets |
+| `Uploader.MediaUpload`, a client stream | `media` | one call per stream being uploaded, with the camera's key in its metadata: the SDP, then the raw RTP and RTCP packets |
 
 The two endpoints are the `control` and `media` of the configuration, and through the
 proxy they are one address, the agents' port, `:6000`: the proxy routes each call by its
@@ -76,6 +76,36 @@ compete. Among the profiles of the best encoding on offer, the smallest frame at
 `minSubstreamHeight` tall wins, or the largest when none is that tall, and the token
 breaks a tie, so the order is total and a camera does not change codec between two
 reconnects.
+
+## Which name a camera gets
+
+A camera is registered under a **key**, and uploaded under the same one. The key is the
+camera's identity at the hub -- the agent it is bound to, its archive, whom it is shared
+with -- and a directory and a segment of a URL there, so the hub takes few characters
+in one: `A-Z a-z 0-9 . _ -`, 128 at most, and neither `.` nor `..`.
+
+What a device says of itself is none of that. ONVIF has it report `urn:uuid:<uuid>`,
+WS-Discovery recommends `uuid:<uuid>`, and a device writes either, in either case, in
+braces, or a name of its maker's own; the agent has no say in it, and where it runs
+nobody may be there to correct it. So `cameraKey`, in `lanagent/key.go`, makes the key
+of whatever the device reports:
+
+1. the blanks around it go, then one leading `urn:uuid:` or `uuid:`, in any case, then
+   the braces around what is left;
+2. a UUID is the key, in lower case, so that one device is one camera however it writes
+   its identifier, in a probe reply or in answer to `GetEndpointReference`;
+3. anything else the hub takes is the key as it is;
+4. anything else has each run of bytes the hub refuses made one `-`, and the first twelve
+   hex digits of the SHA-256 of what step 1 left appended, so that two devices are never
+   made one camera by being cleaned; it is cut to fit in 128.
+
+An identifier that names nothing, in a probe reply, is taken for none, and the device is
+asked for its own.
+
+The device's identifier is still what the agent speaks ONVIF with, and it is logged once
+beside the key, as `reported`, when the camera is added. A `uuid` of the configuration
+is not the device's word but its operator's: it is the key as written, and the agent
+refuses to start with one the hub would refuse.
 
 ## Internal agents
 

@@ -82,9 +82,11 @@ func validateStaticCamera(cam CameraConfig) error {
 		return errors.New("configured camera without an address")
 	case strings.Contains(cam.Address, "://"), strings.Contains(cam.Address, "/"):
 		return fmt.Errorf("camera address %q: want host or host:port, not a URL", cam.Address)
-	case strings.ContainsAny(cam.UUID, " \t\r\n"):
-		// A LIST reply separates identifiers with spaces.
-		return fmt.Errorf("camera uuid %q contains a blank", cam.UUID)
+	case cam.UUID != "" && !safeKey(cam.UUID):
+		// It is the camera's key as written, and the hub would refuse it at
+		// every registration, for as long as the agent runs.
+		return fmt.Errorf("camera uuid %q: want %d characters at most, of A-Z a-z 0-9 . _ -, and neither . nor ..: "+
+			"it is what the hub files the camera under", cam.UUID, maxKeyLen)
 	}
 
 	u, err := url.Parse("http://" + cam.Address + "/onvif/device_service")

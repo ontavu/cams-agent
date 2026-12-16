@@ -64,15 +64,18 @@ type CameraAgent interface {
 }
 
 // CameraFactory instantiates the agent of a freshly learned camera and returns a
-// controller for it, together with the agent itself. auth is what the device was
-// reached with, and what its media session has to be opened with: a camera the
-// configuration names may have credentials of its own.
+// controller for it, together with the agent itself. key is what the camera is
+// registered under, and so what its upload has to name it by: never what
+// appliance calls itself, which is the device's word and may be nothing the
+// hub takes. auth is what the device was reached with, and what its media
+// session has to be opened with: a camera the configuration names may have
+// credentials of its own.
 //
 // The LAN agent does not know how a camera agent is built, which is what keeps
 // camagent out of every package but the process entry point. It does name
 // camctrl, for the contract only: a controller package is a dependency this
 // agent is allowed to have, an agent package is not.
-type CameraFactory func(appliance sdk.Appliance, auth networking.ClientAuth) (camctrl.CameraController, CameraAgent, error)
+type CameraFactory func(key string, appliance sdk.Appliance, auth networking.ClientAuth) (camctrl.CameraController, CameraAgent, error)
 
 // deviceOpener contacts a device and settles its identifier. Agent.openDevice
 // is the one in use; the tests put a camera of their own in its place.
@@ -591,25 +594,47 @@ func (lan *Agent) refreshKnown(id, xaddr string, generation uint32, static bool)
 func (lan *Agent) learnSingleCameraSync(ctx context.Context, generation uint32, discovered networking.ClientInfo, auth networking.ClientAuth, static bool) error {
 	xaddr := canonicalXaddr(discovered.Xaddr)
 
+	// A configured uuid is its operator's word, checked when the agent
+	// started, and the camera's key as written. Anything else is the device's
+	// own word, which cameraKey makes a key of.
+	configured := static && discovered.Uuid != ""
+
 	// Preliminary check of the existence of the camera, before starting expensive queries
-	if lan.refreshKnown(discovered.Uuid, xaddr, generation, static) {
+	known := discovered.Uuid
+	if !configured && known != "" {
+		var err error
+		if known, err = cameraKey(known); err != nil {
+			// A probe reply whose endpoint reference names nothing carried
+			// none: the device is asked for its own, below.
+			known, discovered.Uuid = "", ""
+		}
+	}
+	if lan.refreshKnown(known, xaddr, generation, static) {
 		return nil
 	}
 
+	// Under the identifier as it came: it is the device's, and what the ONVIF
+	// client knows it by.
 	appliance, err := lan.open(ctx, discovered, auth)
 	if err != nil {
 		return err
 	}
 
-	// An identifier is what a LIST reply is made of, and the fields there are
-	// separated by spaces. This one comes from the device, so it is checked
-	// before it can make a reply ambiguous.
-	camID := appliance.GetUUID()
-	if camID == "" || strings.ContainsAny(camID, " \t\r\n") {
+	// The key is what the hub files the camera under, and what a LIST reply is
+	// made of, its fields separated by spaces. Whatever it was made from, it
+	// is held to the hub's rule before it is either.
+	reported := appliance.GetUUID()
+	camID := reported
+	if !configured {
+		if camID, err = cameraKey(reported); err != nil {
+			return err
+		}
+	}
+	if !safeKey(camID) {
 		return fmt.Errorf("camera identifier %q %w", camID, errkind.ErrNotValid)
 	}
 
-	// Checked again under the identifier the device gave, which for a
+	// Checked again under the key made of what the device gave, which for a
 	// configured camera is the first one there is. Building an agent for a
 	// camera already known would bind an endpoint only to release it.
 	if lan.refreshKnown(camID, xaddr, generation, static) {
@@ -617,7 +642,7 @@ func (lan *Agent) learnSingleCameraSync(ctx context.Context, generation uint32, 
 	}
 
 	// Here come the http requests
-	ctl, agent, err := lan.newCamera(appliance, auth)
+	ctl, agent, err := lan.newCamera(camID, appliance, auth)
 	if err != nil {
 		return fmt.Errorf("camera agent: %w", err)
 	}
@@ -645,8 +670,11 @@ func (lan *Agent) learnSingleCameraSync(ctx context.Context, generation uint32, 
 		static:     static,
 	}
 	lan.devices.Add(entry)
+	// With what the device calls itself, which is what its own pages and its
+	// label show: whoever reads this far from the camera has only the key.
 	utils.Logger.Info().
 		Str("key", entry.PK()).
+		Str("reported", reported).
 		Str("endpoint", discovered.Xaddr).
 		Uint32("gen", generation).
 		Bool("static", static).

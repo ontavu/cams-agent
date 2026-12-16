@@ -113,7 +113,7 @@ func TestCameraBundle_ReleasesBothEndpointsWhenItStops(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			camID := fmt.Sprintf("urn:uuid:bundle-%d-%d", i, time.Now().UnixNano())
+			camID := fmt.Sprintf("bundle-%d-%d", i, time.Now().UnixNano())
 			cfg := DefaultConfig()
 			cfg.UpstreamMedia.Address = closedAddress(t)
 			dial, err := newDialer(TLSConfig{}, nil, true)
@@ -122,7 +122,7 @@ func TestCameraBundle_ReleasesBothEndpointsWhenItStops(t *testing.T) {
 			}
 			build := newCameraFactory(cfg, dial)
 
-			ctl, agent, err := build(testAppliance{uuid: camID}, networking.ClientAuth{})
+			ctl, agent, err := build(camID, testAppliance{uuid: "urn:uuid:" + camID}, networking.ClientAuth{})
 			if err != nil {
 				t.Fatalf("build: %v", err)
 			}
@@ -146,11 +146,49 @@ func TestCameraBundle_ReleasesBothEndpointsWhenItStops(t *testing.T) {
 				t.Errorf("controller close: %v", err)
 			}
 
-			ctl, agent, err = build(testAppliance{uuid: camID}, networking.ClientAuth{})
+			ctl, agent, err = build(camID, testAppliance{uuid: "urn:uuid:" + camID}, networking.ClientAuth{})
 			if err != nil {
 				t.Fatalf("the camera cannot be built again once its bundle returned: %v", err)
 			}
 			closeCamera(t, ctl, agent)
 		})
+	}
+}
+
+// A camera is built under the key the LAN agent registered it under, and not
+// under what its device calls itself, which the hub may well refuse: the
+// upload names the camera by it, and the hub's door checks an upload against
+// the registration.
+func TestCameraFactory_BuildsUnderTheKeyItIsGiven(t *testing.T) {
+	key := fmt.Sprintf("factory-key-%d", time.Now().UnixNano())
+	cfg := DefaultConfig()
+	cfg.UpstreamMedia.Address = closedAddress(t)
+	dial, err := newDialer(TLSConfig{}, nil, true)
+	if err != nil {
+		t.Fatalf("newDialer: %v", err)
+	}
+
+	ctl, agent, err := newCameraFactory(cfg, dial)(key, testAppliance{uuid: "urn:uuid:" + key}, networking.ClientAuth{})
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer closeCamera(t, ctl, agent)
+
+	bundle, ok := agent.(*cameraBundle)
+	if !ok {
+		t.Fatalf("the factory built a %T", agent)
+	}
+	if got := bundle.sink.camID; got != key {
+		t.Errorf("the upload names the camera %q, want its key %q", got, key)
+	}
+	if got := bundle.agent.ID(); got != key {
+		t.Errorf("the camera agent is named %q, want its key %q", got, key)
+	}
+	pusher, err := mediabus.DialPush("test", camMediaURL(key))
+	if err != nil {
+		t.Fatalf("no media endpoint under the key: %v", err)
+	}
+	if err := pusher.Close(); err != nil {
+		t.Errorf("pusher close: %v", err)
 	}
 }

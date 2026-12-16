@@ -31,9 +31,12 @@ type CameraConfig struct {
 	// URL http://<Address>/onvif/device_service is built. A URL is refused.
 	Address string
 
-	// UUID is the identifier the camera is registered under. Left empty, the
-	// device is asked for its endpoint reference, which is the identifier
-	// WS-Discovery advertises; a camera that cannot answer that needs one here.
+	// UUID is the key the camera is registered under, as written: what the
+	// hub takes as a camera's identifier, which New holds it to, and a UUID
+	// only by habit. Left empty, the device is asked for its endpoint
+	// reference, which is the identifier WS-Discovery advertises, and
+	// cameraKey makes the key of it; a camera that cannot answer that needs
+	// one here.
 	UUID string
 
 	// User and Password replace the agent's credentials for this camera, each

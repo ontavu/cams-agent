@@ -244,8 +244,7 @@ func (b *cameraBundle) Close() error {
 // assembled. Handing this closure to the LAN agent is what keeps camagent out
 // of every other package.
 func newCameraFactory(cfg AgentConfig, dial upagent.Dialer) lanagent.CameraFactory {
-	return func(appliance sdk.Appliance, auth networking.ClientAuth) (camctrl.CameraController, lanagent.CameraAgent, error) {
-		camID := appliance.GetUUID()
+	return func(camID string, appliance sdk.Appliance, auth networking.ClientAuth) (camctrl.CameraController, lanagent.CameraAgent, error) {
 		busURL := camBusURL(camID)
 		mediaURL := camMediaURL(camID)
 
@@ -260,7 +259,7 @@ func newCameraFactory(cfg AgentConfig, dial upagent.Dialer) lanagent.CameraFacto
 		// credentials are the device's, which for a configured camera may not be
 		// the agent's.
 		agent, err := camagent.New(camagent.FromSDK(appliance), busURL, mediaURL,
-			camagent.WithCredentials(auth.Username, auth.Password))
+			camagent.WithKey(camID), camagent.WithCredentials(auth.Username, auth.Password))
 		if err != nil {
 			if cerr := sink.Close(); cerr != nil {
 				utils.Logger.Warn().Err(cerr).Str("cam", camID).Msg("media sink close")

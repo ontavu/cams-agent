@@ -103,13 +103,21 @@ func (n *fakeNetwork) contacted() []openCall {
 type fakeFactory struct {
 	mutex sync.Mutex
 	auths []networking.ClientAuth
+	keys  []string
 }
 
-func (f *fakeFactory) build(_ sdk.Appliance, auth networking.ClientAuth) (camctrl.CameraController, CameraAgent, error) {
+func (f *fakeFactory) build(key string, _ sdk.Appliance, auth networking.ClientAuth) (camctrl.CameraController, CameraAgent, error) {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
 	f.auths = append(f.auths, auth)
+	f.keys = append(f.keys, key)
 	return &fakeController{}, &fakeAgent{}, nil
+}
+
+func (f *fakeFactory) builtAs() []string {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	return append([]string(nil), f.keys...)
 }
 
 func (f *fakeFactory) built() []networking.ClientAuth {
@@ -264,7 +272,7 @@ func TestStatic_LearnedWithItsOwnCredentials(t *testing.T) {
 		t.Fatalf("camera agents built with %+v, want once with %+v", built, want)
 	}
 	got := snapshot(lan)
-	if len(got) != 1 || got[0] != (entrySnapshot{id: "urn:uuid:cam-1", xaddr: "192.168.1.64:80", static: true}) {
+	if len(got) != 1 || got[0] != (entrySnapshot{id: "cam-1", xaddr: "192.168.1.64:80", static: true}) {
 		t.Fatalf("registry = %+v", got)
 	}
 }
@@ -324,7 +332,7 @@ func TestStatic_RetriedUntilItAnswers(t *testing.T) {
 
 	network.setDown("192.168.1.64", false)
 	lan.learnStaticCamerasSync(roundCtx(t), 2)
-	if got := lan.Cameras(); len(got) != 1 || got[0] != "urn:uuid:cam-1" {
+	if got := lan.Cameras(); len(got) != 1 || got[0] != "cam-1" {
 		t.Fatalf("cameras = %v once the device answers", got)
 	}
 }
@@ -356,12 +364,12 @@ func TestStatic_NeverPurged(t *testing.T) {
 	}, network, &fakeFactory{})
 
 	lan.learnStaticCamerasSync(roundCtx(t), 1)
-	registerAtGeneration(lan, "urn:uuid:discovered", 1, &fakeController{})
+	registerAtGeneration(lan, "discovered", 1, &fakeController{})
 
-	if got := purgedIDs(lan, 10); len(got) != 1 || got[0] != "urn:uuid:discovered" {
+	if got := purgedIDs(lan, 10); len(got) != 1 || got[0] != "discovered" {
 		t.Fatalf("purged %v, want only the discovered camera", got)
 	}
-	if got := lan.Cameras(); len(got) != 1 || got[0] != "urn:uuid:static" {
+	if got := lan.Cameras(); len(got) != 1 || got[0] != "static" {
 		t.Fatalf("cameras = %v after the purge", got)
 	}
 }
@@ -416,13 +424,13 @@ func TestStatic_SameIdentifierElsewhereIsNotMerged(t *testing.T) {
 	lan.learnStaticCamerasSync(roundCtx(t), 1)
 
 	got := snapshot(lan)
-	if len(got) != 1 || got[0] != (entrySnapshot{id: "urn:uuid:cam-1", xaddr: "192.168.1.64:80", static: false}) {
+	if len(got) != 1 || got[0] != (entrySnapshot{id: "cam-1", xaddr: "192.168.1.64:80", static: false}) {
 		t.Fatalf("registry = %+v", got)
 	}
 	if built := factory.built(); len(built) != 1 {
 		t.Fatalf("%d camera agents built, want one", len(built))
 	}
-	if purged := purgedIDs(lan, 10); len(purged) != 1 || purged[0] != "urn:uuid:cam-1" {
+	if purged := purgedIDs(lan, 10); len(purged) != 1 || purged[0] != "cam-1" {
 		t.Fatalf("purged %v: the discovered camera became unpurgeable", purged)
 	}
 }
@@ -460,7 +468,7 @@ type barrierFactory struct {
 	agents []*fakeAgent
 }
 
-func (f *barrierFactory) build(_ sdk.Appliance, _ networking.ClientAuth) (camctrl.CameraController, CameraAgent, error) {
+func (f *barrierFactory) build(_ string, _ sdk.Appliance, _ networking.ClientAuth) (camctrl.CameraController, CameraAgent, error) {
 	if f.arrived.Add(1) == 2 {
 		close(f.release)
 	}
@@ -609,7 +617,7 @@ func TestDiscovered_SameAddressDifferentCameras(t *testing.T) {
 
 	got := lan.Cameras()
 	sort.Strings(got)
-	if len(got) != 2 || got[0] != "urn:uuid:new" || got[1] != "urn:uuid:old" {
+	if len(got) != 2 || got[0] != "new" || got[1] != "old" {
 		t.Fatalf("cameras = %v, want both", got)
 	}
 }
@@ -645,7 +653,7 @@ func TestRunStaticLoop_RoundPerTrigger(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("runStaticLoop did not return on a cancelled context")
 	}
-	if got := lan.Cameras(); len(got) != 1 || got[0] != "urn:uuid:cam-1" {
+	if got := lan.Cameras(); len(got) != 1 || got[0] != "cam-1" {
 		t.Fatalf("cameras = %v after the round", got)
 	}
 }
@@ -757,7 +765,7 @@ func TestStatic_LearnedFromADevice(t *testing.T) {
 
 	lan.learnStaticCamerasSync(roundCtx(t), 1)
 
-	if got := lan.Cameras(); len(got) != 1 || got[0] != "urn:uuid:from-device" {
+	if got := lan.Cameras(); len(got) != 1 || got[0] != "from-device" {
 		t.Fatalf("cameras = %v", got)
 	}
 }
@@ -786,7 +794,7 @@ type stoppableFactory struct {
 	agents []*stoppableAgent
 }
 
-func (f *stoppableFactory) build(_ sdk.Appliance, _ networking.ClientAuth) (camctrl.CameraController, CameraAgent, error) {
+func (f *stoppableFactory) build(_ string, _ sdk.Appliance, _ networking.ClientAuth) (camctrl.CameraController, CameraAgent, error) {
 	ctl := &fakeController{}
 	agent := &stoppableAgent{stop: make(chan struct{})}
 	f.mutex.Lock()
@@ -840,7 +848,7 @@ func TestCamera_StoppedOnItsOwnIsLearnedAgain(t *testing.T) {
 		},
 		{
 			name: "configured",
-			cfg:  Config{Cameras: []CameraConfig{{Address: "192.168.1.64", UUID: "urn:uuid:cam-1"}}},
+			cfg:  Config{Cameras: []CameraConfig{{Address: "192.168.1.64", UUID: "cam-1"}}},
 			learn: func(lan *Agent, gen uint32) {
 				lan.learnStaticCamerasSync(roundCtx(t), gen)
 			},
@@ -866,7 +874,7 @@ func TestCamera_StoppedOnItsOwnIsLearnedAgain(t *testing.T) {
 			}
 
 			tc.learn(lan, 2)
-			if got := lan.Cameras(); len(got) != 1 || got[0] != "urn:uuid:cam-1" {
+			if got := lan.Cameras(); len(got) != 1 || got[0] != "cam-1" {
 				t.Fatalf("cameras = %v after the next round", got)
 			}
 			if n := factory.count(); n != 2 {
@@ -903,8 +911,8 @@ func TestCamera_PurgedIsClosedOnce(t *testing.T) {
 func TestForget_LeavesANewerEntryAlone(t *testing.T) {
 	lan := newAgent(t)
 	oldCtl, newCtl := &fakeController{}, &fakeController{}
-	older := &cameraEntry{id: "urn:uuid:cam-1", ctl: oldCtl}
-	newer := &cameraEntry{id: "urn:uuid:cam-1", ctl: newCtl}
+	older := &cameraEntry{id: "cam-1", ctl: oldCtl}
+	newer := &cameraEntry{id: "cam-1", ctl: newCtl}
 	lan.dataLock.Lock()
 	lan.devices.Add(newer)
 	lan.dataLock.Unlock()
@@ -942,7 +950,7 @@ func TestLearn_ADeviceThatNeverAnswersHoldsBackNothing(t *testing.T) {
 			name: "configured",
 			cfg: Config{Cameras: []CameraConfig{
 				{Address: "192.168.1.64"},
-				{Address: "192.168.1.65", UUID: "urn:uuid:cam-2"},
+				{Address: "192.168.1.65", UUID: "cam-2"},
 			}},
 			learn: func(lan *Agent) { lan.learnStaticCamerasSync(context.Background(), 1) },
 		},
@@ -977,7 +985,7 @@ func TestLearn_ADeviceThatNeverAnswersHoldsBackNothing(t *testing.T) {
 				t.Fatal("a device that never answers held the round")
 			}
 
-			if got := lan.Cameras(); len(got) != 1 || got[0] != "urn:uuid:cam-2" {
+			if got := lan.Cameras(); len(got) != 1 || got[0] != "cam-2" {
 				t.Fatalf("cameras = %v, want the device after the silent one", got)
 			}
 		})
@@ -1013,7 +1021,7 @@ func (f *fakeController) exits() int {
 func TestPurge_NotOnceTheAgentIsStopping(t *testing.T) {
 	lan := newStaticAgent(t, Config{GraceGenerations: 1}, newFakeNetwork(), &fakeFactory{})
 	ctl := &fakeController{}
-	registerAtGeneration(lan, "urn:uuid:stale", 1, ctl)
+	registerAtGeneration(lan, "stale", 1, ctl)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -1034,8 +1042,8 @@ func TestPurge_StoppingMidwaySendsNoMoreExit(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ctls := []*cancellingController{{cancel: cancel}, {cancel: cancel}}
-	registerAtGeneration(lan, "urn:uuid:stale-a", 1, ctls[0])
-	registerAtGeneration(lan, "urn:uuid:stale-b", 1, ctls[1])
+	registerAtGeneration(lan, "stale-a", 1, ctls[0])
+	registerAtGeneration(lan, "stale-b", 1, ctls[1])
 
 	lan.learnAllCamerasSync(ctx, 10, nil)
 
