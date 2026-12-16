@@ -224,7 +224,8 @@ under one `uuid`, stop the agent at start-up. For each:
 * `uuid` is the key the camera is registered under, as written, the `<camera>` of
   `cams-hub-cli play`: 128 characters at most, of `A-Z a-z 0-9 . _ -`, and neither `.`
   nor `..`, since the hub takes nothing else. Any other stops the agent at start-up, a
-  device's `urn:uuid:...` included: write what follows the prefix. Left out, the device is
+  device's `urn:uuid:...` included: write the `key` the agent logged for that camera,
+  which for a UUID is what follows the prefix, in lower case and without braces. Left out, the device is
   asked for its endpoint reference, which is the identifier discovery would have
   reported, and the key is made of it; a camera that cannot answer that needs it set.
 * `user` and `password` replace the agent's ONVIF credentials for that camera, each on

@@ -95,9 +95,11 @@ of whatever the device reports:
 2. a UUID is the key, in lower case, so that one device is one camera however it writes
    its identifier, in a probe reply or in answer to `GetEndpointReference`;
 3. anything else the hub takes is the key as it is;
-4. anything else has each run of bytes the hub refuses made one `-`, and the first twelve
-   hex digits of the SHA-256 of what step 1 left appended, so that two devices are never
-   made one camera by being cleaned; it is cut to fit in 128.
+4. anything else has each run of bytes the hub refuses made one `-`, and the dashes at
+   either end dropped; that name, cut to 115 characters, is followed by `-` and the first
+   twelve hex digits of the SHA-256 of what step 1 left, so that two devices are never
+   made one camera by being cleaned, and a name of which nothing is left is those digits
+   alone.
 
 An identifier that names nothing, in a probe reply, is taken for none, and the device is
 asked for its own.
