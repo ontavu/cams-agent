@@ -148,8 +148,8 @@ connection: the agent logs that it was most likely revoked or mistyped, and dial
 after a pause that doubles at each refusal in a row, up to five minutes. A registration
 the hub accepts ends the backoff.
 
-What the hub decides about *which* camera a caller may reach is not built yet: see
-[cams's TODO.md](https://github.com/ontavu/cams/blob/main/TODO.md#1-authentication-and-authorization).
+Who may watch a camera once it is registered is the hub's to decide:
+[cams's AUTHORIZATION.md](https://github.com/ontavu/cams/blob/main/AUTHORIZATION.md#where-the-decision-is-made).
 
 ### The capture archive
 
