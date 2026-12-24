@@ -11,7 +11,7 @@ and relays their streams to a hub. It is two commands:
   [capture archive](#the-capture-archive), with no hub at all.
 
 The hub's own client, which logs a person in and asks the hub for a stream, is
-`cams-hub-cli`, built with the hub: [cams's ARCHITECTURE.md](https://github.com/ontavu/cams/blob/main/ARCHITECTURE.md#the-role-of-each-entity)
+`cams-hub-cli`, built with the hub: [cams's ARCHITECTURE.md](https://github.com/ontavu/cams/blob/main/ARCHITECTURE.md#the-parts)
 says what each client talks to, and as whom.
 
 How it works inside, and the calls it makes to the hub, are in
