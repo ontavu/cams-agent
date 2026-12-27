@@ -19,7 +19,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
+	"github.com/ontavu/cams-agent/errkind"
 	"github.com/ontavu/cams-go-utils/utils"
 	"github.com/ontavu/go-swarm"
 	"github.com/rs/zerolog"
@@ -52,6 +54,25 @@ type Handler func(ctx context.Context, f Frame) error
 type Puller struct {
 	name string
 	sock mangos.Socket
+	idle func(ctx context.Context)
+}
+
+// OnIdle has f called when no frame came for as long as after, and once more
+// for each such silence that follows. Like the handler, it is called from the
+// serving goroutine and never beside it, so it needs no lock either.
+//
+// It is how the end of a stream is known here: a pusher that closes abandons
+// its queue, so a frame that said so might never arrive. It is to be called
+// before Serve.
+func (p *Puller) OnIdle(after time.Duration, f func(ctx context.Context)) error {
+	if after <= 0 {
+		return fmt.Errorf("an idle time of %v %w", after, errkind.ErrNotValid)
+	}
+	if err := p.sock.SetOption(mangos.OptionRecvDeadline, after); err != nil {
+		return fmt.Errorf("set receive deadline: %w", err)
+	}
+	p.idle = f
+	return nil
 }
 
 // ListenPull binds the endpoint at bindURL.
@@ -111,6 +132,12 @@ func (p *Puller) Serve(ctx context.Context, h Handler) {
 
 	for {
 		msg, err := p.sock.RecvMsg()
+		if errors.Is(err, mangos.ErrRecvTimeout) && ctx.Err() == nil {
+			if p.idle != nil {
+				p.idle(ctx)
+			}
+			continue
+		}
 		if err != nil {
 			// A closed socket is how cancellation reaches us, not a failure.
 			if errors.Is(err, mangos.ErrClosed) || ctx.Err() != nil {

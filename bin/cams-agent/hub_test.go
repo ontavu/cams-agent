@@ -42,6 +42,10 @@ type testHub struct {
 	// success. Set before the hub serves, and only read after.
 	endUpload func(upload, frames int) (bool, error)
 
+	// ended, when set, is told how each upload the hub did not end itself did:
+	// io.EOF when the agent finished it. Set before the hub serves.
+	ended chan error
+
 	mutex   sync.Mutex
 	calls   []hubCall
 	uploads [][]*pb.DownstreamMediaFrame
@@ -93,6 +97,9 @@ func (h *testHub) MediaUpload(stream pb.Uploader_MediaUploadServer) error {
 
 	for frames := 1; ; frames++ {
 		f, err := stream.Recv()
+		if err != nil && h.ended != nil {
+			h.ended <- err
+		}
 		if errors.Is(err, io.EOF) {
 			return stream.SendAndClose(&pb.None{})
 		}

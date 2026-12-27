@@ -57,6 +57,9 @@ so does each upload. Every stream on an HTTP/2 connection shares its flow-contro
 so uploads held back by the hub's back pressure would freeze the control stream if they
 shared its connection.
 
+**An upload ends with its stream.** A few seconds after a camera's last packet, the agent
+ends the call, and the hub closes the recording there; the next Play opens another.
+
 **An upload is reopened under a camera that still streams.** The proxy ends every upload
 after an hour, and the hub may end one. The media sink keeps the camera's last SDP, opens
 another upload at once, sends it that SDP and goes on with the frames; the hub starts its

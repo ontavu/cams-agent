@@ -62,6 +62,19 @@ func frameTypeToPB(t mediabus.FrameType) (pb.DownstreamMediaFrameType, error) {
 // reopened as fast as the camera sends frames.
 const reopenInterval = time.Second
 
+const (
+	// streamIdle is how long a camera sends nothing before its stream is over
+	// and its upload is ended. Longer than the camera's agent waits for a
+	// packet before it gives the stream up, so that an upload is not ended
+	// under a stream that still runs. One that was would be reopened by the
+	// next frame, as after any other end.
+	streamIdle = 6 * time.Second
+
+	// endTimeout is how long the hub may take to answer an upload that ended.
+	// The next stream of the camera waits meanwhile, on the bus.
+	endTimeout = 2 * time.Second
+)
+
 // grpcMediaSink is the media upstream of one camera: it pulls the frames the
 // camera pushes and forwards them to the hub.
 //
@@ -69,7 +82,9 @@ const reopenInterval = time.Second
 // camera connects to it. Its state is touched only from the serving goroutine,
 // so it needs no lock.
 //
-// A session description opens an upload, and the next one replaces it. An
+// A session description opens an upload, and the next one replaces it. When the
+// camera stops, its upload ends: until then the hub would hold the last fragment
+// open, and show whoever comes next a recording that stopped as a live one. An
 // upload can also end under a camera that still streams -- the proxy in front of
 // the hub ends every upload after an hour, and the hub may end one -- and the
 // sink then opens another, sends it the last session description, and goes on
@@ -113,13 +128,17 @@ func NewGrpcMediaSink(userID, camID, endpoint string, dial upagent.Dialer, bindU
 	if err != nil {
 		return nil, err
 	}
-	return &grpcMediaSink{
+	sink := &grpcMediaSink{
 		puller:   puller,
 		userID:   userID,
 		camID:    camID,
 		endpoint: endpoint,
 		dial:     dial,
-	}, nil
+	}
+	if err := puller.OnIdle(streamIdle, sink.onIdle); err != nil {
+		return nil, errors.Join(err, puller.Close())
+	}
+	return sink, nil
 }
 
 // Close releases the media endpoint of a sink that will never Run.
@@ -168,6 +187,37 @@ func (sink *grpcMediaSink) onFrame(ctx context.Context, f mediabus.Frame) error 
 	}
 
 	return sink.forward(ctx, frame)
+}
+
+// onIdle ends the upload of a camera that sends nothing more, if one is open:
+// the hub is told that nothing follows, and answers once it has what came.
+func (sink *grpcMediaSink) onIdle(ctx context.Context) {
+	if sink.upload == nil {
+		return
+	}
+
+	// CloseAndRecv has no deadline of its own, and closing the connection is
+	// what releases it.
+	cnx := sink.cnx
+	timer := time.AfterFunc(endTimeout, func() {
+		if err := cnx.Close(); err != nil {
+			utils.Logger.Debug().Err(err).Str("cam", sink.camID).Msg("upload close")
+		}
+	})
+	_, err := sink.upload.CloseAndRecv()
+	if !timer.Stop() {
+		// It closed the connection, or is about to.
+		sink.cnx = nil
+	}
+	sink.upload = nil
+	sink.closeStream()
+
+	switch {
+	case err == nil:
+		utils.Logger.Info().Str("cam", sink.camID).Msg("upload ended with its stream")
+	case ctx.Err() == nil:
+		utils.Logger.Warn().Err(err).Str("cam", sink.camID).Msg("upload end")
+	}
 }
 
 // forward sends one frame on the upload in progress.

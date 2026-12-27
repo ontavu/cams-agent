@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ontavu/cams-agent/errkind"
 	"github.com/ontavu/cams-agent/mediabus"
 	"go.nanomsg.org/mangos/v3"
 	"go.nanomsg.org/mangos/v3/protocol/push"
@@ -207,6 +208,66 @@ func TestPushPull_RoundTrip(t *testing.T) {
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatalf("frame %d never arrived", i)
+		}
+	}
+}
+
+// The end of a stream is told by the silence after it, whether its pusher
+// closed or not, and frames are taken after it as before.
+func TestServe_TellsASilence(t *testing.T) {
+	url := testURL(t)
+	puller, err := mediabus.ListenPull("test", url)
+	if err != nil {
+		t.Fatalf("ListenPull: %v", err)
+	}
+	if err := puller.OnIdle(0, func(context.Context) {}); !errors.Is(err, errkind.ErrNotValid) {
+		t.Errorf("OnIdle(0) = %v, want a refusal", err)
+	}
+	// Written by the serving goroutine alone, handler and idle alike.
+	said := make(chan string, 64)
+	if err := puller.OnIdle(50*time.Millisecond, func(context.Context) { said <- "silence" }); err != nil {
+		t.Fatalf("OnIdle: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		puller.Serve(ctx, func(_ context.Context, f mediabus.Frame) error {
+			said <- string(f.Payload)
+			return nil
+		})
+	}()
+	defer func() {
+		cancel()
+		<-served
+	}()
+
+	for _, frame := range []string{"first", "second"} {
+		pusher, err := mediabus.DialPush("test", url)
+		if err != nil {
+			t.Fatalf("DialPush: %v", err)
+		}
+		if err := pusher.Send(mediabus.FrameRTP, 0, []byte(frame)); err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+		// The silences before the frame, then the frame, then one after it.
+		for want := frame; want != ""; {
+			select {
+			case got := <-said:
+				switch {
+				case got == want && want == "silence":
+					want = ""
+				case got == want:
+					want = "silence"
+				case got != "silence":
+					t.Fatalf("got %q, want %q", got, want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("no %q", want)
+			}
+		}
+		if err := pusher.Close(); err != nil {
+			t.Errorf("pusher close: %v", err)
 		}
 	}
 }
