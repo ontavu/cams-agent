@@ -26,6 +26,7 @@ import (
 	"github.com/ontavu/cams-agent/lanagent"
 	"github.com/ontavu/cams-agent/lanctrl"
 	"github.com/ontavu/cams-agent/upagent"
+	"github.com/ontavu/cams-agent/upctrl"
 	"github.com/ontavu/cams-go-utils/utils"
 	"github.com/ontavu/go-swarm"
 	"github.com/ontavu/onvif/v2/networking"
@@ -215,29 +216,49 @@ func camMediaURL(camID string) string { return "inproc://cams/media/" + camID }
 type cameraBundle struct {
 	agent *camagent.Agent
 	sink  *grpcMediaSink
+
+	// upstream is what the agent tells the hub of a motion through. Nil unless
+	// the configuration has motion recorded.
+	upstream *upctrl.Client
 }
 
 // Run serves both halves and returns when either is done. An ensemble rather
 // than a swarm: a camera whose upstream has stopped has nowhere to push, and an
 // upstream whose camera has exited has nothing to forward.
 func (b *cameraBundle) Run(ctx context.Context) {
+	defer func() {
+		if err := b.closeUpstream(); err != nil {
+			utils.Logger.Warn().Err(err).Str("cam", b.agent.ID()).Msg("camera close")
+		}
+	}()
 	swarm.EnsembleRun(ctx, b.sink.Run, b.agent.Run)
 }
 
-// Close releases both halves. It is what the LAN agent calls for a camera it
+func (b *cameraBundle) closeUpstream() error {
+	if b.upstream == nil {
+		return nil
+	}
+	if err := b.upstream.Close(); err != nil {
+		return fmt.Errorf("upstream controller: %w", err)
+	}
+	return nil
+}
+
+// Close releases all of it. It is what the LAN agent calls for a camera it
 // built and then decided not to start.
 func (b *cameraBundle) Close() error {
-	// Both are attempted whatever the first one says, since both hold an
+	// Each is attempted whatever the one before says, since each holds an
 	// endpoint that would otherwise leak.
 	agentErr := b.agent.Close()
 	sinkErr := b.sink.Close()
+	upstreamErr := b.closeUpstream()
 	if agentErr != nil {
 		return fmt.Errorf("camera agent: %w", agentErr)
 	}
 	if sinkErr != nil {
 		return fmt.Errorf("media sink: %w", sinkErr)
 	}
-	return nil
+	return upstreamErr
 }
 
 // newCameraFactory is the only place in the process that knows how a camera is
@@ -255,19 +276,41 @@ func newCameraFactory(cfg AgentConfig, dial upagent.Dialer) lanagent.CameraFacto
 			return nil, nil, fmt.Errorf("media sink: %w", err)
 		}
 
+		options := []camagent.Option{
+			camagent.WithKey(camID), camagent.WithCredentials(auth.Username, auth.Password),
+		}
+
+		// Dialled here and not handed in: the upstream agent is built after the
+		// LAN agent this factory is given to, and is bound by the time a camera
+		// is learned.
+		var upstream *upctrl.Client
+		if cfg.RecordMotion {
+			if upstream, err = upctrl.New(upBusURL); err != nil {
+				if cerr := sink.Close(); cerr != nil {
+					utils.Logger.Warn().Err(cerr).Str("cam", camID).Msg("media sink close")
+				}
+				return nil, nil, fmt.Errorf("upstream controller: %w", err)
+			}
+			options = append(options, camagent.WithMotion(camagent.EventsFromSDK(appliance), upstream))
+		}
+
 		// The agent binds too, so the controller below can dial right away. The
 		// credentials are the device's, which for a configured camera may not be
 		// the agent's.
-		agent, err := camagent.New(camagent.FromSDK(appliance), busURL, mediaURL,
-			camagent.WithKey(camID), camagent.WithCredentials(auth.Username, auth.Password))
+		agent, err := camagent.New(camagent.FromSDK(appliance), busURL, mediaURL, options...)
 		if err != nil {
 			if cerr := sink.Close(); cerr != nil {
 				utils.Logger.Warn().Err(cerr).Str("cam", camID).Msg("media sink close")
 			}
+			if upstream != nil {
+				if cerr := upstream.Close(); cerr != nil {
+					utils.Logger.Warn().Err(cerr).Str("cam", camID).Msg("upstream controller close")
+				}
+			}
 			return nil, nil, fmt.Errorf("camera agent: %w", err)
 		}
 
-		bundle := &cameraBundle{agent: agent, sink: sink}
+		bundle := &cameraBundle{agent: agent, sink: sink, upstream: upstream}
 
 		ctl, err := camctrl.New(camID, busURL)
 		if err != nil {

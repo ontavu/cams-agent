@@ -194,6 +194,7 @@ The file is JSON, and every field it omits keeps its default:
 | `discover` | `["!lo", "!docker.*", ".*"]` | The interfaces discovery probes; see below. |
 | `interfaces` | none | Interfaces probed whatever the patterns say. |
 | `cameras` | none | The cameras discovery does not reach; see below. |
+| `record_motion` | `false` | Whether the cameras' motion is recorded with nobody watching; see below. |
 | `scan_period` | `60` | Seconds between two rescans: the interfaces, and the configured cameras not reached yet. |
 | `check_period` | `10` | Seconds between two checks: every camera pinged, and a count logged. |
 | `register_period` | `5` | Seconds between two registrations with the hub. |
@@ -230,6 +231,14 @@ under one `uuid`, stop the agent at start-up. For each:
   reported, and the key is made of it; a camera that cannot answer that needs it set.
 * `user` and `password` replace the agent's ONVIF credentials for that camera, each on
   its own.
+
+`record_motion` has the agent listen to what each camera says of motion, over ONVIF, and
+tell the hub for as long as something moves. The hub then has that camera streamed, and so
+records it, as if somebody watched. The camera is the judge of what moves: its
+sensitivity, its zones and its schedule are set in the camera. A camera with no ONVIF
+events is played as before, and the log says so once, `the camera has no events`. A hub too
+old to take the reports records what is watched, and the log says that too. The recording
+starts a moment after the motion does: the camera has to be asked for its stream first.
 
 ## Licence
 

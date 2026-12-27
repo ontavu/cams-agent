@@ -42,6 +42,7 @@ one dial both upstreams share is `bin/cams-agent/dial.go`.
 | Call | Endpoint | What it carries |
 |---|---|---|
 | `Registrar.Register`, unary | `control` | one call per camera: [its key](#which-name-a-camera-gets) and what it emits, again every `register_period`; a camera the hub refuses is skipped until the next |
+| `Registrar.Report`, unary | `control` | with [`record_motion`](README.md#configuration) alone: a camera's key, when something moves in front of it, and again at a third of the lease the hub answers for as long as it does |
 | `Controller.Control`, a stream the agent opens | `control` | `PLAY` and `STOP`, pushed down by the hub |
 | `Uploader.MediaUpload`, a client stream | `media` | one call per stream being uploaded, with the camera's key in its metadata: the SDP, then the raw RTP and RTCP packets |
 
@@ -124,10 +125,12 @@ only through messages — which is also what makes each of them testable alone.
 The internal agents:
 * one for the **upstream** connection to the Hub. It performs the registrations and
   receives the `Play`/`Stop` commands, which it hands to the LAN agent's controller —
-  it has no camera of its own, and depends on no other agent;
+  it has no camera of its own, and depends on no other agent. It also carries what the
+  camera agents have to say of motion;
 * one for the **LAN** discovery. It is the camera manager: it knows which cameras exist,
   and it creates the camera agents;
-* one per **camera**, created by the LAN agent.
+* one per **camera**, created by the LAN agent. Where motion is recorded, it also holds a
+  subscription to its camera's events, whether the camera plays or not.
 
 Each agent has a controller structure acting as a client, which owns the wire protocol
 of that agent. `main()` owns the upstream and LAN agents; the LAN agent owns the camera
@@ -155,6 +158,7 @@ flowchart LR
     subgraph up["upstream agent"]
       reg["registration loop"]
       ctl["control stream reader"]
+      reports["bus server"]
     end
     subgraph lan["LAN agent"]
       nics["rescan loop, one per interface"]
@@ -174,6 +178,7 @@ flowchart LR
   timers -- "PING" --> cam
   nics -- "EXIT, on a purge" --> cam
   cam -- "SDP, RTP, RTCP" --> sink
+  cam -- "MOTION" --> reports
   lan -. "owns" .-> bundle
 
   nics -- "WS-Discovery, ONVIF" --> cameras
@@ -182,6 +187,7 @@ flowchart LR
   cameras -- "RTP, RTCP" --> cam
 
   reg -- "Registrar.Register" --> hub
+  reports -- "Registrar.Report" --> hub
   hub -- "Controller.Control" --> ctl
   sink -- "Uploader.MediaUpload" --> hub
 ```
@@ -194,14 +200,14 @@ flowchart LR
 | `bin/cams-agent-cli/` | `cams-agent-cli`, the agent's client: `cam play`, which drives a camera itself, with no hub. It is meant to drive the running agent too, through a local API that nothing off its machine reaches; the agent has none yet. The hub's client is cams-hub's `cams-hub-cli`. |
 | `agentbus/` | The control bus: REQ/REP, one line of text per command. Framing, client side, serving loop. No vocabulary of its own. |
 | `mediabus/` | The data bus: PUSH/PULL, binary media frames. The camera connects, the upstream binds. |
-| `camagent/` | The agent of one camera: the ONVIF query of its media profiles, the RTSP session, and pushing the media frames onto the data bus. Imported only by `main`. |
+| `camagent/` | The agent of one camera: the ONVIF query of its media profiles, the RTSP session, pushing the media frames onto the data bus, and what the camera says of motion (`motion.go`). Imported only by `main`. |
 | `camctrl/` | The controller of a camera agent, and the vocabulary they exchange. |
 | `lanagent/` | The agent managing the LAN: NIC discovery, the camera registry, the camera lifecycles. Imported only by `main`. |
 | `lanctrl/` | The controller of the LAN agent, and the vocabulary they exchange. |
 | `lan/` | The host's network interfaces, as the system reports them. |
 | `errkind/` | The kinds of failure a caller may branch on, as sentinels to wrap with `%w`. Imports nothing of this module. |
-| `upagent/` | The agent holding the link to the hub: registrations out, `Play`/`Stop` in. Imported only by `main`. |
-| `upctrl/` | The controller of the upstream agent: `PING` and `STATE`, nothing more. |
+| `upagent/` | The agent holding the link to the hub: registrations and motions out, `Play`/`Stop` in. Imported only by `main`. |
+| `upctrl/` | The controller of the upstream agent: `PING`, `STATE`, and `MOTION`, which a camera agent sends. |
 | `transport/` | A raw UDP socket pair, which nothing imports. |
 | `ci/check.sh` | Everything CI checks; see [AGENTS.md](AGENTS.md). |
 | `Dockerfile` | The image of `cams-agent` and `cams-agent-cli`; see [README.md](README.md). |

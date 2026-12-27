@@ -25,6 +25,7 @@ import (
 	"github.com/ontavu/cams-agent/camctrl"
 	"github.com/ontavu/cams-agent/lanagent"
 	"github.com/ontavu/cams-agent/mediabus"
+	"github.com/ontavu/cams-agent/upagent"
 	"github.com/ontavu/onvif/v2/networking"
 	"github.com/ontavu/onvif/v2/sdk"
 )
@@ -151,6 +152,54 @@ func TestCameraBundle_ReleasesBothEndpointsWhenItStops(t *testing.T) {
 				t.Fatalf("the camera cannot be built again once its bundle returned: %v", err)
 			}
 			closeCamera(t, ctl, agent)
+		})
+	}
+}
+
+// Motion is recorded where it is asked for and nowhere else: by default a camera
+// has no way to tell the hub anything. Where it is, the camera holds one, which
+// goes with it.
+func TestCameraFactory_RecordsMotionOnlyWhenAsked(t *testing.T) {
+	dial, err := newDialer(TLSConfig{}, nil, true)
+	if err != nil {
+		t.Fatalf("newDialer: %v", err)
+	}
+	up, err := upagent.New(upagent.Config{Dial: dial}, nil, upBusURL)
+	if err != nil {
+		t.Fatalf("upagent.New: %v", err)
+	}
+	defer func() {
+		if err := up.Close(); err != nil {
+			t.Errorf("upstream agent close: %v", err)
+		}
+	}()
+
+	for _, asked := range []bool{false, true} {
+		t.Run(fmt.Sprint(asked), func(t *testing.T) {
+			cfg := DefaultConfig()
+			if cfg.RecordMotion {
+				t.Fatal("motion is recorded without being asked for")
+			}
+			if err := cfg.LoadString(fmt.Sprintf(`{"record_motion": %v}`, asked)); err != nil {
+				t.Fatalf("configuration: %v", err)
+			}
+			cfg.UpstreamMedia.Address = closedAddress(t)
+
+			key := fmt.Sprintf("motion-%v-%d", asked, time.Now().UnixNano())
+			ctl, agent, err := newCameraFactory(cfg, dial)(key, testAppliance{uuid: key}, networking.ClientAuth{})
+			if err != nil {
+				t.Fatalf("build: %v", err)
+			}
+			upstream := agent.(*cameraBundle).upstream
+			if (upstream != nil) != asked {
+				t.Errorf("the camera can tell the hub of a motion: %v, want %v", upstream != nil, asked)
+			}
+			closeCamera(t, ctl, agent)
+			if upstream != nil {
+				if _, err := upstream.State(); err == nil {
+					t.Error("the way to the hub outlived its camera")
+				}
+			}
 		})
 	}
 }

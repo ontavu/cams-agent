@@ -147,6 +147,11 @@ type AgentConfig struct {
 	CheckPeriod      int64    `json:"check_period"`
 	RegisterPeriod   int64    `json:"register_period"`
 
+	// RecordMotion has each camera's motion told to the hub, which then wants
+	// the camera, and so records it, with nobody watching. False unless asked
+	// for: until then nothing leaves the LAN that a person did not ask to see.
+	RecordMotion bool `json:"record_motion"`
+
 	Interfaces []string       `json:"interfaces"`
 	Cameras    []CameraConfig `json:"cameras"`
 

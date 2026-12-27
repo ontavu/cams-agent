@@ -52,10 +52,16 @@ type controlStream interface {
 	Recv() (*pb.DownstreamControlRequest, error)
 }
 
-// registrar is the hub's registration RPC. pb.RegistrarClient satisfies it as
-// it stands, being a single-method interface already.
+// registrar is the hub's registration RPC, the part of pb.RegistrarClient that
+// the registration loop calls.
 type registrar interface {
 	Register(ctx context.Context, in *pb.RegisterRequest, opts ...grpc.CallOption) (*pb.None, error)
+}
+
+// reporter is the hub's report of what happens in front of a camera, the other
+// part of pb.RegistrarClient.
+type reporter interface {
+	Report(ctx context.Context, in *pb.ReportRequest, opts ...grpc.CallOption) (*pb.ReportAnswer, error)
 }
 
 // Agent keeps the connection to the hub's control plane.
@@ -77,6 +83,21 @@ type Agent struct {
 	// registration the hub accepts sets it back to zero. Written by the
 	// registration loop and the reconnect loop, hence atomic.
 	refusals atomic.Uint32
+
+	// reports is where the reports of the connection under way go, and nil
+	// while there is none. Written by the reconnect loop and read by the bus
+	// handler.
+	reports atomic.Pointer[reports]
+}
+
+// reports is the reports of one connection.
+type reports struct {
+	hub reporter
+
+	// unsupported says that this hub takes none: it is older than the method,
+	// and is not asked again before the next connection, which may reach
+	// another. Touched by the bus handler alone.
+	unsupported bool
 }
 
 // New builds the agent and binds its bus endpoint at bindURL.
@@ -164,13 +185,13 @@ func refused(err error) bool {
 }
 
 // dispatch answers one request from the bus.
-func (us *Agent) dispatch(_ context.Context, verb, arg string) (reply []byte, exit bool) {
+func (us *Agent) dispatch(ctx context.Context, verb, arg string) (reply []byte, exit bool) {
 	cmd, err := upctrl.ParseCommand(verb)
 	if err != nil {
 		utils.Logger.Warn().Err(err).Str("verb", verb).Msg("up bus command")
 		return agentbus.EncodeErr(err), false
 	}
-	if arg != "" {
+	if (arg != "") != (cmd == upctrl.CommandMotion) {
 		return agentbus.EncodeErr(fmt.Errorf("argument %q to %s %w", arg, verb, errkind.ErrNotValid)), false
 	}
 
@@ -179,12 +200,52 @@ func (us *Agent) dispatch(_ context.Context, verb, arg string) (reply []byte, ex
 		return agentbus.EncodeOK(""), false
 	case upctrl.CommandState:
 		return agentbus.EncodeOK(string(us.State())), false
+	case upctrl.CommandMotion:
+		// The one verb that waits on the hub, and so holds the others back, for
+		// upctrl.ReportTimeout at most.
+		lease, err := us.reportMotion(ctx, arg)
+		if err != nil {
+			return agentbus.EncodeErr(err), false
+		}
+		return agentbus.EncodeOK(upctrl.EncodeLease(lease)), false
 	default:
 		// ParseCommand accepted it, so this package is missing a case.
 		err := fmt.Errorf("command %q %w", string(cmd), errkind.ErrNotSupported)
 		utils.Logger.Warn().Err(err).Msg("up bus command")
 		return agentbus.EncodeErr(err), false
 	}
+}
+
+// reportMotion tells the hub that something moves in front of a camera, and
+// returns how long the hub wants the camera for.
+//
+// A refusal is the caller's to log, and ends nothing: the registrations, which
+// go to the same service with the same credential, are what tell a connection
+// that has to be dialled again.
+func (us *Agent) reportMotion(ctx context.Context, camID string) (time.Duration, error) {
+	link := us.reports.Load()
+	if link == nil {
+		return 0, fmt.Errorf("a link to the hub %w", errkind.ErrNotFound)
+	}
+	if link.unsupported {
+		return 0, fmt.Errorf("a report to this hub %w", errkind.ErrNotSupported)
+	}
+
+	ctx = wire.WithSession(WithAccount(metadata.NewOutgoingContext(ctx, metadata.MD{}), us.cfg.User))
+	ctx, cancel := context.WithTimeout(ctx, upctrl.ReportTimeout)
+	defer cancel()
+	answer, err := link.hub.Report(ctx, &pb.ReportRequest{
+		Id:   &pb.StreamId{User: us.cfg.User, Stream: camID},
+		Kind: pb.EventKind_EVENT_KIND_MOTION,
+	})
+	if status.Code(err) == codes.Unimplemented {
+		link.unsupported = true
+		utils.Logger.Warn().Msg("the hub takes no reports of motion: it is older than this agent, and records what is watched")
+	}
+	if err != nil {
+		return 0, fmt.Errorf("report: %w", err)
+	}
+	return time.Duration(answer.GetLeaseSeconds()) * time.Second, nil
 }
 
 // connectAndServe holds one connection to the hub for as long as it lasts.
@@ -237,6 +298,10 @@ func (us *Agent) connectAndServe(ctx context.Context) error {
 	us.up.Store(true)
 	defer us.up.Store(false)
 
+	registrar := pb.NewRegistrarClient(cnx)
+	us.reports.Store(&reports{hub: registrar})
+	defer us.reports.Store(nil)
+
 	// Two independent goroutines, and no channel between them. The command
 	// reader used to hand its work to the registrar's goroutine through an
 	// unbuffered channel, which only meant that a slow command stalled the
@@ -257,7 +322,7 @@ func (us *Agent) connectAndServe(ctx context.Context) error {
 		},
 		func(c context.Context) {
 			defer stopStream()
-			if err := us.runRegistrar(c, pb.NewRegistrarClient(cnx)); refused(err) {
+			if err := us.runRegistrar(c, registrar); refused(err) {
 				registerRefusal = err
 			} else if err != nil {
 				utils.Logger.Warn().Err(err).Msg("upstream error")

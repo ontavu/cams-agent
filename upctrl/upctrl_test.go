@@ -19,12 +19,13 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ontavu/cams-agent/agentbus"
 )
 
 func TestParseCommand_RoundTrip(t *testing.T) {
-	for _, cmd := range []Command{CommandPing, CommandState} {
+	for _, cmd := range []Command{CommandPing, CommandState, CommandMotion} {
 		t.Run(string(cmd), func(t *testing.T) {
 			got, err := ParseCommand(string(cmd))
 			if err != nil {
@@ -99,6 +100,21 @@ func TestParseCommand_AfterDecodeRequest(t *testing.T) {
 		}
 		if got, err := ParseCommand(verb); err != nil || got != CommandState {
 			t.Fatalf("payload %q became %q (%v)", payload, string(got), err)
+		}
+	}
+}
+
+// A lease crosses the bus as whole seconds, and what is no lease is an error: a
+// camera kept for a time nobody gave would be one the hub does not know of.
+func TestLease(t *testing.T) {
+	for _, lease := range []time.Duration{0, time.Second, time.Minute, 24 * time.Hour} {
+		if got, err := ParseLease(EncodeLease(lease)); err != nil || got != lease {
+			t.Errorf("%v came back as %v (%v)", lease, got, err)
+		}
+	}
+	for _, token := range []string{"", "-1", "1.5", "60s", "99999999999"} {
+		if got, err := ParseLease(token); err == nil {
+			t.Errorf("ParseLease(%q) = %v, want an error", token, got)
 		}
 	}
 }
