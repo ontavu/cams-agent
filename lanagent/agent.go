@@ -94,6 +94,10 @@ type cameraEntry struct {
 	// xaddr is where the device was reached, in canonicalXaddr's form.
 	xaddr string
 
+	// name is what the device called itself when it was learned, "" when it
+	// did not say. It is never logged.
+	name string
+
 	// static marks a camera the configuration names. It is never purged: it is
 	// there because somebody asked for it, not because it answered a probe.
 	static bool
@@ -132,6 +136,13 @@ type Agent struct {
 	staticAddresses map[string]bool
 
 	open deviceOpener
+
+	// nameOf asks a device what it is called, "" when it does not say. It is
+	// askName; the tests put an answer of their own in its place.
+	nameOf func(context.Context, sdk.Appliance) string
+
+	// nameTimeout is the constant of that name, a field as contactTimeout is.
+	nameTimeout time.Duration
 
 	// contactTimeout is deviceContactTimeout, a field so that a test need not
 	// wait that long for a device that never answers.
@@ -179,10 +190,12 @@ func New(cfg Config, newCamera CameraFactory, bindURL string) (*Agent, error) {
 
 		staticTrigger:  make(chan uint32, rescanBacklog),
 		contactTimeout: deviceContactTimeout,
+		nameTimeout:    nameTimeout,
 
 		GraceGenerations: cfg.GraceGenerations,
 	}
 	lan.open = lan.openDevice
+	lan.nameOf = lan.askName
 
 	for _, itf := range cfg.Interfaces {
 		lan.registerInterface(itf)
@@ -247,6 +260,17 @@ func (lan *Agent) dispatch(_ context.Context, verb, arg string) (reply []byte, e
 		}
 		return agentbus.EncodeOK(camctrl.EncodeMedia(media)), false
 
+	case lanctrl.CommandName:
+		if arg == "" {
+			return agentbus.EncodeErr(fmt.Errorf("%s without a camera %w", verb, errkind.ErrNotValid)), false
+		}
+		name, err := lan.CameraName(arg)
+		if err != nil {
+			utils.Logger.Warn().Err(err).Str("cam", arg).Msg("lan bus command")
+			return agentbus.EncodeErr(err), false
+		}
+		return agentbus.EncodeOK(lanctrl.EncodeName(name)), false
+
 	default:
 		// ParseCommand accepted it, so this package is missing a case.
 		err := fmt.Errorf("command %q %w", string(cmd), errkind.ErrNotSupported)
@@ -278,6 +302,19 @@ func (lan *Agent) CameraMedia(camID string) (camctrl.Media, error) {
 		return media, fmt.Errorf("media: %w", err)
 	}
 	return media, nil
+}
+
+// CameraName returns what one camera called itself when it was learned, ""
+// when it did not say. The camera is not asked again.
+func (lan *Agent) CameraName(camID string) (string, error) {
+	lan.dataLock.Lock()
+	defer lan.dataLock.Unlock()
+
+	entry, ok := lan.devices.Get(camID)
+	if !ok {
+		return "", fmt.Errorf("%s: %w", camID, ErrNoSuchCamera)
+	}
+	return entry.name, nil
 }
 
 // UpdateStreamExpectation forwards a command from the hub to one camera.
@@ -641,6 +678,9 @@ func (lan *Agent) learnSingleCameraSync(ctx context.Context, generation uint32, 
 		return nil
 	}
 
+	// Asked only of a camera about to be added, and with no lock held.
+	name := lan.nameOf(ctx, appliance)
+
 	// Here come the http requests
 	ctl, agent, err := lan.newCamera(camID, appliance, auth)
 	if err != nil {
@@ -668,6 +708,7 @@ func (lan *Agent) learnSingleCameraSync(ctx context.Context, generation uint32, 
 		generation: generation,
 		xaddr:      xaddr,
 		static:     static,
+		name:       name,
 	}
 	lan.devices.Add(entry)
 	// With what the device calls itself, which is what its own pages and its

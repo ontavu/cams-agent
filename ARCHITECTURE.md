@@ -41,7 +41,7 @@ one dial both upstreams share is `bin/cams-agent/dial.go`.
 
 | Call | Endpoint | What it carries |
 |---|---|---|
-| `Registrar.Register`, unary | `control` | one call per camera: [its key](#which-name-a-camera-gets) and what it emits, again every `register_period`; a camera the hub refuses is skipped until the next |
+| `Registrar.Register`, unary | `control` | one call per camera: [its key](#which-name-a-camera-gets), what it emits and what it calls itself, again every `register_period`; a camera the hub refuses is skipped until the next |
 | `Registrar.Report`, unary | `control` | with [`record_motion`](README.md#configuration) alone: a camera's key, when something moves in front of it, and again at a third of the lease the hub answers for as long as it does |
 | `Controller.Control`, a stream the agent opens | `control` | `PLAY` and `STOP`, pushed down by the hub |
 | `Uploader.MediaUpload`, a client stream | `media` | one call per stream being uploaded, with the camera's key in its metadata: the SDP, then the raw RTP and RTCP packets |
@@ -172,7 +172,7 @@ flowchart LR
     end
   end
 
-  reg -- "LIST, MEDIA" --> lanbus
+  reg -- "LIST, MEDIA, NAME" --> lanbus
   ctl -- "PLAY, PAUSE" --> lanbus
   lanbus -- "PLAY, PAUSE, MEDIA" --> cam
   timers -- "PING" --> cam

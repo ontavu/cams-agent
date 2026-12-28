@@ -620,6 +620,41 @@ func TestBus_MediaReachesTheCamera(t *testing.T) {
 	}
 }
 
+func TestCameraName_UnknownCamera(t *testing.T) {
+	lan := newAgent(t)
+
+	if _, err := lan.CameraName("nope"); !errors.Is(err, ErrNoSuchCamera) {
+		t.Fatalf("error %v does not match ErrNoSuchCamera", err)
+	}
+}
+
+// The reply is one line whose fields are split on blanks, and a name is what a
+// device says it is: each has to come back as it went, the empty one included.
+func TestBus_NameReachesTheClient(t *testing.T) {
+	lan, cli := serveAgent(t)
+
+	for i, want := range []string{"Front door", "Entrée", "100%", " a  b ", ""} {
+		id := fmt.Sprintf("cam-%d", i)
+		func() {
+			lan.dataLock.Lock()
+			defer lan.dataLock.Unlock()
+			lan.devices.Add(&cameraEntry{id: id, ctl: &fakeController{}, name: want})
+		}()
+
+		got, err := cli.Name(id)
+		if err != nil {
+			t.Fatalf("Name of %q: %v", want, err)
+		}
+		if got != want {
+			t.Errorf("Name = %q, want %q", got, want)
+		}
+	}
+
+	if _, err := cli.Name("nope"); !errors.Is(err, agentbus.ErrRemote) {
+		t.Fatalf("an unknown camera answered %v, want a refusal", err)
+	}
+}
+
 // The check tick nudges every camera, which is what finishes a transition the
 // camera could not finish alone.
 //

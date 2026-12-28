@@ -5,7 +5,7 @@ go 1.26.7
 require (
 	github.com/bluenviron/gortsplib/v5 v5.6.4
 	github.com/jfsmig/go-bags v0.3.0
-	github.com/ontavu/cams-api v1.4.2-0.20261227152101-6629be78ffa5
+	github.com/ontavu/cams-api v1.5.1-0.20261228230724-35a4eb3324f3
 	github.com/ontavu/cams-go-utils v0.6.1
 	github.com/ontavu/go-swarm v0.1.0
 	github.com/ontavu/go-wsd/v2 v2.0.0
