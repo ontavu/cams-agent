@@ -64,10 +64,13 @@ func (lan *Agent) askName(ctx context.Context, appliance sdk.Appliance) string {
 // deviceName is what a device calls itself: its first name scope that says
 // something, else its hostname, else "". A device that will not say is a device
 // like any other, so no failure here is the caller's concern.
+//
+// A failure is logged without its error: one that reads an answer quotes it, and
+// the answer is the name.
 func deviceName(ctx context.Context, dev nameAsker) string {
 	scopes, err := dev.GetScopes(ctx, device.GetScopes{})
 	if err != nil {
-		utils.Logger.Debug().Err(err).Str("action", "scopes").Msg("device name")
+		utils.Logger.Debug().Str("action", "scopes").Msg("device name not read")
 	}
 	for _, scope := range scopes.Scopes {
 		item := strings.TrimSpace(string(scope.ScopeItem))
@@ -88,14 +91,16 @@ func deviceName(ctx context.Context, dev nameAsker) string {
 
 	host, err := dev.GetHostname(ctx, device.GetHostname{})
 	if err != nil {
-		utils.Logger.Debug().Err(err).Str("action", "hostname").Msg("device name")
+		utils.Logger.Debug().Str("action", "hostname").Msg("device name not read")
 		return ""
 	}
 	return cleanName(string(host.HostnameInformation.Name))
 }
 
 // cleanName makes of a device's word a name fit to be sent: valid UTF-8, which
-// protobuf insists on for the whole message, on one line, and short.
+// protobuf insists on for the whole message, on one line, and short. A name in
+// which nothing is visible is none. What it returns is a copy, so that a name
+// does not keep the whole answer it was read from in memory.
 func cleanName(name string) string {
 	name = strings.ToValidUTF8(name, "")
 	name = strings.Map(func(r rune) rune {
@@ -109,9 +114,20 @@ func cleanName(name string) string {
 	runes := 0
 	for i := range name {
 		if runes == maxNameRunes {
-			return strings.TrimSpace(name[:i])
+			name = strings.TrimSpace(name[:i])
+			break
 		}
 		runes++
 	}
-	return name
+	if !strings.ContainsFunc(name, visible) {
+		return ""
+	}
+	return strings.Clone(name)
+}
+
+// visible is whether a character shows by itself: a blank, a control character
+// and one of format, such as U+200B, do not. One of format beside others is
+// kept, since some emoji are joined by one.
+func visible(r rune) bool {
+	return !unicode.IsSpace(r) && !unicode.IsControl(r) && !unicode.Is(unicode.Cf, r)
 }
