@@ -55,6 +55,7 @@ type fakeLan struct {
 	calls  []string
 	failOn string
 	media  map[string]camctrl.Media
+	names  map[string]string
 }
 
 func (f *fakeLan) record(name string) error {
@@ -85,6 +86,15 @@ func (f *fakeLan) Media(camID string) (camctrl.Media, error) {
 		return camctrl.Media{}, nil
 	}
 	return m, nil
+}
+
+func (f *fakeLan) Name(camID string) (string, error) {
+	if err := f.record("Name"); err != nil {
+		return "", err
+	}
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	return f.names[camID], nil
 }
 
 func (f *fakeLan) List() ([]string, error) {
@@ -670,6 +680,54 @@ func TestRegisterAll_MediaFailureStillRegisters(t *testing.T) {
 	}
 	if got := reg.requests[0].Encoding; got != pb.VideoEncoding_VIDEO_ENCODING_UNSPECIFIED {
 		t.Fatalf("carried encoding %v, want UNSPECIFIED", got)
+	}
+}
+
+func TestRegisterAll_CarriesTheName(t *testing.T) {
+	lan := &fakeLan{
+		ids:   []string{"cam-named", "cam-silent"},
+		names: map[string]string{"cam-named": "Front door"},
+	}
+	us := newAgent(t, lan)
+
+	reg := &fakeRegistrar{}
+	if err := us.registerAll(context.Background(), reg); err != nil {
+		t.Fatalf("registerAll: %v", err)
+	}
+	if len(reg.requests) != 2 {
+		t.Fatalf("registered %d cameras, want 2", len(reg.requests))
+	}
+	for i, want := range []string{"Front door", ""} {
+		if got := reg.requests[i].Name; got != want {
+			t.Errorf("%s carried the name %q, want %q", reg.requests[i].Id.Stream, got, want)
+		}
+	}
+}
+
+// The hub keeps the name it had when none is sent, so a name that cannot be
+// read costs nothing but itself.
+func TestRegisterAll_NameFailureStillRegisters(t *testing.T) {
+	lan := &fakeLan{
+		ids:    []string{"cam-a"},
+		media:  map[string]camctrl.Media{"cam-a": {Encoding: camctrl.EncodingH264}},
+		names:  map[string]string{"cam-a": "Front door"},
+		failOn: "Name",
+	}
+	us := newAgent(t, lan)
+
+	reg := &fakeRegistrar{}
+	if err := us.registerAll(context.Background(), reg); err != nil {
+		t.Fatalf("registerAll: %v", err)
+	}
+	if len(reg.requests) != 1 {
+		t.Fatalf("registered %d cameras, want 1", len(reg.requests))
+	}
+	got := reg.requests[0]
+	if got.Name != "" {
+		t.Fatalf("carried the name %q, want none", got.Name)
+	}
+	if got.Encoding != pb.VideoEncoding_VIDEO_ENCODING_H264 {
+		t.Fatalf("carried encoding %v, want H264", got.Encoding)
 	}
 }
 

@@ -26,7 +26,7 @@ import (
 
 func TestParseCommand_RoundTrip(t *testing.T) {
 	for _, cmd := range []Command{
-		CommandList, CommandPlay, CommandPause, CommandPing,
+		CommandList, CommandPlay, CommandPause, CommandPing, CommandName,
 	} {
 		t.Run(string(cmd), func(t *testing.T) {
 			got, err := ParseCommand(string(cmd))
@@ -128,6 +128,29 @@ func TestListReply_RoundTrip(t *testing.T) {
 	got := DecodeIDs(arg)
 	if len(got) != 2 || got[0] != "cam-a" || got[1] != "cam-b" {
 		t.Fatalf("round trip gave %v, want %v", got, ids)
+	}
+}
+
+func TestNameReply_RoundTrip(t *testing.T) {
+	for _, name := range []string{"", "Front door", "Entrée", "100%", " a  b ", "%20"} {
+		arg, err := agentbus.DecodeReply(agentbus.EncodeOK(EncodeName(name)))
+		if err != nil {
+			t.Fatalf("DecodeReply of %q: %v", name, err)
+		}
+		if got, err := DecodeName(arg); err != nil || got != name {
+			t.Errorf("round trip of %q gave %q, %v", name, got, err)
+		}
+	}
+}
+
+// A name is never logged, and an error is.
+func TestDecodeName_DoesNotQuoteTheName(t *testing.T) {
+	_, err := DecodeName("secret%zz")
+	if !errors.Is(err, errkind.ErrNotValid) {
+		t.Fatalf("error %v, want ErrNotValid", err)
+	}
+	if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "%zz") {
+		t.Fatalf("error %v quotes the name", err)
 	}
 }
 

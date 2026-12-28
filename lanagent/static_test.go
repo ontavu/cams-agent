@@ -139,6 +139,9 @@ func newStaticAgent(t *testing.T, cfg Config, network *fakeNetwork, factory *fak
 	if network != nil {
 		lan.open = network.open
 	}
+	// A fakeAppliance has nothing to be asked a name with: a test of names
+	// puts lan.askName back.
+	lan.nameOf = noName
 
 	lan.camsSwarm = swarm.New(context.Background())
 	t.Cleanup(func() {
@@ -150,6 +153,9 @@ func newStaticAgent(t *testing.T, cfg Config, network *fakeNetwork, factory *fak
 	})
 	return lan
 }
+
+// noName is Agent.nameOf for a device that says none.
+func noName(context.Context, sdk.Appliance) string { return "" }
 
 // entrySnapshot is a copy of a registry entry, taken under the lock.
 type entrySnapshot struct {
@@ -535,6 +541,7 @@ func TestRun_LearnsTheConfiguredCameras(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	lan.open = network.open
+	lan.nameOf = noName
 	t.Cleanup(func() {
 		if err := lan.Close(); err != nil {
 			t.Errorf("agent close: %v", err)
@@ -662,8 +669,8 @@ func TestRunStaticLoop_RoundPerTrigger(t *testing.T) {
 
 // onvifStub serves the three calls openDevice makes. An empty reference makes
 // it refuse GetEndpointReference, the way a device that does not implement it
-// answers.
-func onvifStub(t *testing.T, reference string) (xaddr string, asked *atomic.Int32) {
+// answers. scopes, when given, answers GetScopes, which is refused otherwise.
+func onvifStub(t *testing.T, reference string, scopes ...http.HandlerFunc) (xaddr string, asked *atomic.Int32) {
 	t.Helper()
 
 	asked = &atomic.Int32{}
@@ -685,7 +692,12 @@ func onvifStub(t *testing.T, reference string) (xaddr string, asked *atomic.Int3
 		case strings.Contains(req, "GetCapabilities"):
 			reply = soap(`<tds:GetCapabilitiesResponse><tds:Capabilities>` +
 				`<tt:Device><tt:XAddr>http://` + host + `/onvif/device_service</tt:XAddr></tt:Device>` +
+				// A name is asked through Profile S, which wants both.
+				`<tt:Media><tt:XAddr>http://` + host + `/onvif/media_service</tt:XAddr></tt:Media>` +
 				`</tds:Capabilities></tds:GetCapabilitiesResponse>`)
+		case strings.Contains(req, "GetScopes") && len(scopes) > 0:
+			scopes[0](w, r)
+			return
 		case strings.Contains(req, "GetEndpointReference") && reference != "":
 			asked.Add(1)
 			reply = soap(`<tds:GetEndpointReferenceResponse><tds:GUID>` + reference +
@@ -767,6 +779,76 @@ func TestStatic_LearnedFromADevice(t *testing.T) {
 
 	if got := lan.Cameras(); len(got) != 1 || got[0] != "from-device" {
 		t.Fatalf("cameras = %v", got)
+	}
+}
+
+// nameOfEntry is the name kept for a camera, which the test requires to exist.
+func nameOfEntry(t *testing.T, lan *Agent, id string) string {
+	t.Helper()
+	lan.dataLock.Lock()
+	defer lan.dataLock.Unlock()
+	entry, ok := lan.devices.Get(id)
+	if !ok {
+		t.Fatalf("camera %q is not known", id)
+	}
+	return entry.name
+}
+
+// learnFromStub learns the one camera of a stub, asking it its name the way the
+// agent really does.
+func learnFromStub(t *testing.T, xaddr string, tune func(lan *Agent)) *Agent {
+	t.Helper()
+	lan := newStaticAgent(t, Config{Cameras: []CameraConfig{{Address: xaddr}}}, nil, &fakeFactory{})
+	lan.nameOf = lan.askName
+	if tune != nil {
+		tune(lan)
+	}
+	lan.learnStaticCamerasSync(roundCtx(t), 1)
+	return lan
+}
+
+func TestStatic_LearnedWithItsName(t *testing.T) {
+	xaddr, _ := onvifStub(t, "urn:uuid:from-device", func(w http.ResponseWriter, _ *http.Request) {
+		reply := soap(`<tds:GetScopesResponse><tds:Scopes><tt:ScopeDef>Configurable</tt:ScopeDef>` +
+			`<tt:ScopeItem>onvif://www.onvif.org/name/Front%20door</tt:ScopeItem>` +
+			`</tds:Scopes></tds:GetScopesResponse>`)
+		if _, err := w.Write([]byte(reply)); err != nil {
+			t.Errorf("stub write: %v", err)
+		}
+	})
+
+	lan := learnFromStub(t, xaddr, nil)
+
+	if got := nameOfEntry(t, lan, "from-device"); got != "Front door" {
+		t.Fatalf("name = %q, want %q", got, "Front door")
+	}
+}
+
+func TestStatic_LearnedWithoutAName(t *testing.T) {
+	xaddr, _ := onvifStub(t, "urn:uuid:from-device")
+
+	lan := learnFromStub(t, xaddr, nil)
+
+	if got := nameOfEntry(t, lan, "from-device"); got != "" {
+		t.Fatalf("name = %q, want none", got)
+	}
+}
+
+// A device silent about its name is given nameTimeout, far less than the whole
+// contact, and is learned all the same.
+func TestStatic_LearnedThoughItsNameNeverComes(t *testing.T) {
+	xaddr, _ := onvifStub(t, "urn:uuid:from-device", func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	})
+
+	start := time.Now()
+	lan := learnFromStub(t, xaddr, func(lan *Agent) { lan.nameTimeout = 50 * time.Millisecond })
+
+	if got := nameOfEntry(t, lan, "from-device"); got != "" {
+		t.Fatalf("name = %q, want none", got)
+	}
+	if took := time.Since(start); took >= deviceContactTimeout/2 {
+		t.Fatalf("learned after %v: the name was not bounded on its own", took)
 	}
 }
 
