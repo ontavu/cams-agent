@@ -406,6 +406,14 @@ func (us *Agent) registerAll(ctx context.Context, client registrar) error {
 			inReq.GopLength = uint32(media.GopLength)
 		}
 
+		// What the camera calls itself. None sent leaves the hub the one it
+		// had, so a failure costs nothing but this round's name.
+		if name, err := us.lan.Name(camID); err != nil {
+			utils.Logger.Debug().Err(err).Str("cam", camID).Msg("camera name unknown")
+		} else {
+			inReq.Name = name
+		}
+
 		// One deadline per call. Without it a hub that accepts the connection
 		// and then answers nothing parks this loop for good, and since the
 		// reader is parked on its own stream at the same time, the whole
