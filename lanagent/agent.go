@@ -260,6 +260,17 @@ func (lan *Agent) dispatch(_ context.Context, verb, arg string) (reply []byte, e
 		}
 		return agentbus.EncodeOK(camctrl.EncodeMedia(media)), false
 
+	case lanctrl.CommandName:
+		if arg == "" {
+			return agentbus.EncodeErr(fmt.Errorf("%s without a camera %w", verb, errkind.ErrNotValid)), false
+		}
+		name, err := lan.CameraName(arg)
+		if err != nil {
+			utils.Logger.Warn().Err(err).Str("cam", arg).Msg("lan bus command")
+			return agentbus.EncodeErr(err), false
+		}
+		return agentbus.EncodeOK(lanctrl.EncodeName(name)), false
+
 	default:
 		// ParseCommand accepted it, so this package is missing a case.
 		err := fmt.Errorf("command %q %w", string(cmd), errkind.ErrNotSupported)
@@ -291,6 +302,19 @@ func (lan *Agent) CameraMedia(camID string) (camctrl.Media, error) {
 		return media, fmt.Errorf("media: %w", err)
 	}
 	return media, nil
+}
+
+// CameraName returns what one camera called itself when it was learned, ""
+// when it did not say. The camera is not asked again.
+func (lan *Agent) CameraName(camID string) (string, error) {
+	lan.dataLock.Lock()
+	defer lan.dataLock.Unlock()
+
+	entry, ok := lan.devices.Get(camID)
+	if !ok {
+		return "", fmt.Errorf("%s: %w", camID, ErrNoSuchCamera)
+	}
+	return entry.name, nil
 }
 
 // UpdateStreamExpectation forwards a command from the hub to one camera.

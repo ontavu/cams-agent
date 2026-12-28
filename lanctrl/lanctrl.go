@@ -25,6 +25,7 @@ package lanctrl
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -36,7 +37,7 @@ import (
 // Command is a request sent to the LAN agent.
 type Command string
 
-// The commands understood by the LAN agent. PLAY, PAUSE and MEDIA carry a
+// The commands understood by the LAN agent. PLAY, PAUSE, MEDIA and NAME carry a
 // camera identifier; LIST and PING carry nothing.
 //
 // There is no EXIT. The LAN agent lives as long as the process, so a verb that
@@ -47,6 +48,7 @@ const (
 	CommandPause Command = "PAUSE"
 	CommandPing  Command = "PING"
 	CommandMedia Command = "MEDIA"
+	CommandName  Command = "NAME"
 )
 
 // DefaultTimeout bounds one exchange with the LAN agent.
@@ -62,7 +64,7 @@ const DefaultTimeout = 10 * time.Second
 // gets a refusal it can log instead of silence.
 func ParseCommand(verb string) (Command, error) {
 	switch cmd := Command(verb); cmd {
-	case CommandList, CommandPlay, CommandPause, CommandPing, CommandMedia:
+	case CommandList, CommandPlay, CommandPause, CommandPing, CommandMedia, CommandName:
 		return cmd, nil
 	case "":
 		return "", errors.New("empty command")
@@ -99,6 +101,23 @@ func DecodeIDs(arg string) []string {
 	return fields
 }
 
+// EncodeName builds the argument of a NAME reply. A name is what a device says
+// it is and may hold blanks, which a line of the bus does not carry as they are:
+// it is percent-encoded. The empty name is an empty argument.
+func EncodeName(name string) string {
+	return url.PathEscape(name)
+}
+
+// DecodeName undoes EncodeName. The error does not quote the argument, since a
+// name is never logged and an error is.
+func DecodeName(arg string) (string, error) {
+	name, err := url.PathUnescape(arg)
+	if err != nil {
+		return "", fmt.Errorf("name in the reply %w", errkind.ErrNotValid)
+	}
+	return name, nil
+}
+
 // LanController is what a consumer needs in order to drive the LAN agent. It is
 // the canonical name for that contract, declared here beside the vocabulary so
 // that every consumer depends on one declaration rather than its own copy.
@@ -111,6 +130,7 @@ type LanController interface {
 	Play(camID string) error
 	Pause(camID string) error
 	Media(camID string) (camctrl.Media, error)
+	Name(camID string) (string, error)
 }
 
 // Compile-time proof that the client satisfies the contract.
@@ -184,6 +204,15 @@ func (c *Client) Media(camID string) (camctrl.Media, error) {
 	}
 	m, err := camctrl.DecodeMedia(arg)
 	return m, err
+}
+
+// Name returns what one camera calls itself, "" when it did not say.
+func (c *Client) Name(camID string) (string, error) {
+	arg, err := c.bus.Do(string(CommandName), camID)
+	if err != nil {
+		return "", err
+	}
+	return DecodeName(arg)
 }
 
 // Ping checks that the agent is answering.
