@@ -195,6 +195,8 @@ The file is JSON, and every field it omits keeps its default:
 | `interfaces` | none | Interfaces probed whatever the patterns say. |
 | `cameras` | none | The cameras discovery does not reach; see below. |
 | `record_motion` | `false` | Whether the cameras' motion is recorded with nobody watching; see below. |
+| `listener` | none | Where the program that understands sound is, on this machine; see below. |
+| `language` | none | The language spoken in front of the cameras, as in `fr`, which the listener is told. |
 | `scan_period` | `60` | Seconds between two rescans: the interfaces, and the configured cameras not reached yet. |
 | `check_period` | `10` | Seconds between two checks: every camera pinged, and a count logged. |
 | `register_period` | `5` | Seconds between two registrations with the hub. |
@@ -239,6 +241,25 @@ sensitivity, its zones and its schedule are set in the camera. A camera with no 
 events is played as before, and the log says so once, `the camera has no events`. A hub too
 old to take the reports records what is watched, and the log says that too. The recording
 starts a moment after the motion does: the camera has to be asked for its stream first.
+
+`listener` has what the cameras' microphones pick up turned into words and names of
+noises, by a program that runs beside the agent: [listener/README.md](listener/README.md)
+says how. It is `unix:` and a path, or a loopback address and a port; the agent refuses to
+start with anything else, since the sound does not leave the machine. What goes to the hub
+is what was heard: the words, the name of a noise, when, and how far to trust it.
+
+A `listener` listens to nothing by itself. **The owner of a camera says on the hub whether
+it is listened to, and for the noises alone or for the words too**, and the agent asks the
+hub before it opens a microphone, and again every few seconds: a camera is off until it
+answers otherwise, and off again a minute after it no longer answers. The sound is read in
+a session of its own, without the video, whether the camera is watched or not.
+
+The sound has to be G.711, which every ONVIF camera with a microphone can send, or 16-bit
+linear PCM. Many are set to AAC when they leave the factory: the log then says `the camera
+is not listened to`, with the encoding, and the setting is in the camera's own pages.
+
+Whoever may be heard has to know it, and in many places the law forbids it outright, a
+public street or a shop above all: that is the owner's to know before they turn it on.
 
 ## Licence
 

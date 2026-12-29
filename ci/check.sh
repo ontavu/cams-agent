@@ -9,9 +9,10 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 log() { printf '\n=== %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-for tool in go gofmt git; do
+for tool in go gofmt git python3; do
     command -v "$tool" >/dev/null || die "$tool is not on PATH"
 done
+python3 -c 'import numpy' 2> /dev/null || die "the listener's tests need numpy, see listener/README.md"
 
 # Never a workspace: this module is checked against the tagged versions of
 # cams-api, cams-go-utils and go-swarm its go.mod requires, as its CI and its
@@ -69,6 +70,11 @@ fi
 # bus and a media path. A run without it proves very little here.
 log "go test -race"
 go test -race -count=1 -timeout 15m ./...
+
+# Its models are not needed, nor what runs them: the tests bring their own. No
+# bytecode, which would be left in the tree.
+log "the listener's tests"
+(cd listener && python3 -B -m unittest)
 
 # A stale go.mod or go.sum is a build that works on one machine and not the next.
 log "go.mod is tidy"

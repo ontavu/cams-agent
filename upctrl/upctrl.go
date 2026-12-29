@@ -18,11 +18,12 @@
 //
 // Its vocabulary is deliberately thin. Its orders arrive from the hub over gRPC,
 // so what is left is introspection -- whether the link is up, and whether the
-// agent is answering at all -- and the one thing a camera has to tell the hub of
-// its own accord: that something moves in front of it.
+// agent is answering at all -- and what a camera has to tell the hub of its own
+// accord: that something moves in front of it, and what is heard near it.
 package upctrl
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -47,6 +48,10 @@ const (
 	// CommandMotion takes a camera's key, and is answered with how long the hub
 	// wants that camera for, in whole seconds.
 	CommandMotion Command = "MOTION"
+
+	// CommandHear takes what was heard near a camera, as EncodeHear writes it,
+	// and is answered with what its owner wants listened to.
+	CommandHear Command = "HEAR"
 )
 
 // State is what the upstream agent reports about its link to the hub.
@@ -68,7 +73,7 @@ const (
 const DefaultTimeout = 5 * time.Second
 
 // ReportTimeout is how long the upstream agent waits for the hub's answer to a
-// CommandMotion. The other verbs answer from memory.
+// CommandMotion or a CommandHear. The other verbs answer from memory.
 const ReportTimeout = 3 * time.Second
 
 // ParseCommand recognises the plain text form of a command. An unknown verb is
@@ -76,7 +81,7 @@ const ReportTimeout = 3 * time.Second
 // gets a refusal it can log instead of silence.
 func ParseCommand(verb string) (Command, error) {
 	switch cmd := Command(verb); cmd {
-	case CommandPing, CommandState, CommandMotion:
+	case CommandPing, CommandState, CommandMotion, CommandHear:
 		return cmd, nil
 	case "":
 		return "", errors.New("empty command")
@@ -96,17 +101,18 @@ func ParseState(token string) (State, error) {
 }
 
 // UpstreamController is what a consumer needs of the link to the hub: to inspect
-// it, and to tell the hub of a motion. It is the canonical name for that
-// contract, declared here beside the vocabulary so that every consumer depends
+// it, and to tell the hub of a motion or of what is heard. It is the canonical
+// name for that contract, declared here beside the vocabulary so that every consumer depends
 // on one declaration.
 //
-// A camera agent holds one, for Motion alone, when the configuration has its
-// motion reported. Ping and State are for a supervisor or a CLI that would ask
+// A camera agent holds one, for Motion and Hear alone, when the configuration has
+// its motion reported, or names a listener. Ping and State are for a supervisor or a CLI that would ask
 // whether the link is up, and nothing in the process does yet.
 type UpstreamController interface {
 	Ping() error
 	State() (State, error)
 	Motion(camID string) (lease time.Duration, err error)
+	Hear(camID string, sounds []Heard) (Wanted, error)
 	Close() error
 }
 
@@ -174,6 +180,99 @@ func (c *Client) Motion(camID string) (lease time.Duration, err error) {
 		return 0, err
 	}
 	return ParseLease(arg)
+}
+
+// Listening is how much of what is heard near a camera is listened to.
+type Listening string
+
+const (
+	ListeningOff    Listening = "OFF"
+	ListeningNoises Listening = "NOISES"
+	// ListeningAll is the noises, and what people say.
+	ListeningAll Listening = "ALL"
+)
+
+// Heard is one thing heard near a camera: a noise by its name, or words.
+type Heard struct {
+	// ID is unique for the camera, so that what is told twice is known once.
+	ID     string        `json:"id"`
+	At     time.Time     `json:"at"`
+	Lasted time.Duration `json:"lasted"`
+
+	// Noise is the name cams-api gives it, less its prefix: GLASS_BREAK.
+	Noise    string `json:"noise,omitempty"`
+	Text     string `json:"text,omitempty"`
+	Language string `json:"language,omitempty"`
+
+	// Confidence is how sure the model was, and Quality what the sound was
+	// worth, both from 0 to 100.
+	Confidence int `json:"confidence"`
+	Quality    int `json:"quality"`
+}
+
+// Wanted is what the owner of a camera wants listened to near it.
+type Wanted struct {
+	Listening Listening `json:"listening"`
+
+	// Ask is when to ask again, whether anything is heard or not.
+	Ask time.Duration `json:"ask"`
+}
+
+// Hear tells the hub what was heard near a camera, or nothing, and returns what
+// to listen to from now on. It fails while the link is down, and with a hub that
+// is told nothing of the kind.
+func (c *Client) Hear(camID string, sounds []Heard) (Wanted, error) {
+	request, err := EncodeHear(camID, sounds)
+	if err != nil {
+		return Wanted{}, err
+	}
+	arg, err := c.bus.Do(string(CommandHear), request)
+	if err != nil {
+		return Wanted{}, err
+	}
+	return ParseWanted(arg)
+}
+
+type hearRequest struct {
+	Camera string  `json:"camera"`
+	Sounds []Heard `json:"sounds"`
+}
+
+// EncodeHear is the plain text form of what was heard near a camera: JSON, on
+// one line.
+func EncodeHear(camID string, sounds []Heard) (string, error) {
+	encoded, err := json.Marshal(hearRequest{Camera: camID, Sounds: sounds})
+	return string(encoded), err
+}
+
+// ParseHear recognises it. Its error quotes nothing of what was heard.
+func ParseHear(arg string) (camID string, sounds []Heard, err error) {
+	var request hearRequest
+	if err := json.Unmarshal([]byte(arg), &request); err != nil || request.Camera == "" {
+		return "", nil, fmt.Errorf("what was heard near a camera %w", errkind.ErrNotValid)
+	}
+	return request.Camera, request.Sounds, nil
+}
+
+// EncodeWanted is the plain text form of what to listen to.
+func EncodeWanted(wanted Wanted) (string, error) {
+	encoded, err := json.Marshal(wanted)
+	return string(encoded), err
+}
+
+// ParseWanted recognises it. What it does not know is not taken for an order to
+// listen.
+func ParseWanted(token string) (Wanted, error) {
+	var wanted Wanted
+	if err := json.Unmarshal([]byte(token), &wanted); err != nil || wanted.Ask <= 0 {
+		return Wanted{}, fmt.Errorf("what to listen to %w", errkind.ErrNotValid)
+	}
+	switch wanted.Listening {
+	case ListeningOff, ListeningNoises, ListeningAll:
+		return wanted, nil
+	default:
+		return Wanted{}, fmt.Errorf("listening to %q %w", wanted.Listening, errkind.ErrNotValid)
+	}
 }
 
 // EncodeLease is the plain text form of a lease: whole seconds.

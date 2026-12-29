@@ -278,3 +278,24 @@ func TestConfig_DefaultsAreAcceptedByTheLanAgent(t *testing.T) {
 		t.Errorf("agent close: %v", err)
 	}
 }
+
+// A camera is listened to only where the configuration says who does it, and
+// that is this machine: the agent does not start with another.
+func TestLoadConfig_TheListenerIsOnThisMachine(t *testing.T) {
+	load := func(listener string) (AgentConfig, error) {
+		file := filepath.Join(t.TempDir(), "agent.json")
+		if err := os.WriteFile(file, fmt.Appendf(nil, `{"listener": %q}`, listener), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return loadConfig(agentFlags{config: file, insecure: true})
+	}
+	if cfg, err := load(""); err != nil || cfg.hearing != nil {
+		t.Errorf("no listener: %v, %v", cfg.hearing, err)
+	}
+	if cfg, err := load("127.0.0.1:7070"); err != nil || cfg.hearing == nil {
+		t.Errorf("a listener: %v, %v", cfg.hearing, err)
+	}
+	if _, err := load("192.168.1.20:7070"); err == nil {
+		t.Error("the sound would leave the machine")
+	}
+}

@@ -508,9 +508,24 @@ type fakeReporter struct {
 	lease uint32
 	err   error
 
+	// wants is what it answers to what is heard.
+	wants pb.Listening
+
 	got      []*pb.ReportRequest
+	heard    []*pb.HearRequest
 	accounts [][]string
 	bounded  bool
+}
+
+func (f *fakeReporter) Hear(ctx context.Context, in *pb.HearRequest, _ ...grpc.CallOption) (*pb.HearAnswer, error) {
+	md, _ := metadata.FromOutgoingContext(ctx)
+	f.heard = append(f.heard, in)
+	f.accounts = append(f.accounts, md[wire.KeyUser])
+	_, f.bounded = ctx.Deadline()
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &pb.HearAnswer{Listening: f.wants, AskSeconds: 20}, nil
 }
 
 func (f *fakeReporter) Report(ctx context.Context, in *pb.ReportRequest, _ ...grpc.CallOption) (*pb.ReportAnswer, error) {
@@ -580,6 +595,75 @@ func TestBus_MotionTheHubRefuses(t *testing.T) {
 				t.Errorf("the hub was asked %d times, want %d", len(hub.got), tc.want)
 			}
 		})
+	}
+}
+
+// What is heard reaches the hub as it was, under the account every other call
+// names, and what the hub wants comes back. A noise the contract does not name
+// is left out, and a level it does not either listens to nothing.
+func TestBus_Hear(t *testing.T) {
+	us, cli := serveAgent(t)
+	hub := &fakeReporter{wants: pb.Listening_LISTENING_ALL}
+	us.reports.Store(&reports{hub: hub})
+
+	at := time.UnixMilli(1_700_000_000_123)
+	wanted, err := cli.Hear("front-door", []upctrl.Heard{
+		{ID: "a-1", At: at, Lasted: 1200 * time.Millisecond, Noise: "GLASS_BREAK", Confidence: 91, Quality: 64},
+		{ID: "a-2", At: at, Noise: "TRUMPET"},
+		{ID: "a-3", At: at, Noise: "UNSPECIFIED"},
+		{ID: "a-4", At: at.Add(time.Second), Lasted: 2 * time.Second, Text: "Qui est là ?\nMoi", Language: "fr", Confidence: 80, Quality: 70},
+	})
+	if err != nil || wanted != (upctrl.Wanted{Listening: upctrl.ListeningAll, Ask: 20 * time.Second}) {
+		t.Fatalf("Hear = %+v, %v", wanted, err)
+	}
+	if len(hub.heard) != 1 || hub.heard[0].GetId().GetStream() != "front-door" || len(hub.heard[0].GetSounds()) != 2 {
+		t.Fatalf("the hub was told %v", hub.heard)
+	}
+	glass, words := hub.heard[0].GetSounds()[0], hub.heard[0].GetSounds()[1]
+	if glass.GetId() != "a-1" || glass.GetNoise() != pb.Noise_NOISE_GLASS_BREAK || glass.GetAtUnixMs() != 1_700_000_000_123 ||
+		glass.GetDurationMs() != 1200 || glass.GetConfidence() != 91 || glass.GetQuality() != 64 {
+		t.Errorf("the noise: %v", glass)
+	}
+	if words.GetId() != "a-4" || words.GetSpeech().GetText() != "Qui est là ?\nMoi" || words.GetSpeech().GetLanguage() != "fr" {
+		t.Errorf("the words: %v", words)
+	}
+	if !slices.Equal(hub.accounts[0], []string{"someone"}) || !hub.bounded {
+		t.Errorf("account %q, bounded %v", hub.accounts[0], hub.bounded)
+	}
+
+	for level, want := range map[pb.Listening]upctrl.Listening{
+		pb.Listening_LISTENING_OFF: upctrl.ListeningOff, pb.Listening_LISTENING_NOISES: upctrl.ListeningNoises, 9: upctrl.ListeningOff,
+	} {
+		hub.wants = level
+		if wanted, err := cli.Hear("front-door", nil); err != nil || wanted.Listening != want {
+			t.Errorf("%v came back as %+v, %v", level, wanted, err)
+		}
+	}
+}
+
+// A hub older than the call is asked once a connection, and motion is reported
+// to it all the same.
+func TestBus_HearTheHubRefuses(t *testing.T) {
+	us, cli := serveAgent(t)
+	if _, err := cli.Hear("cam", nil); err == nil {
+		t.Fatal("with no link, something is wanted")
+	}
+	hub := &fakeReporter{lease: 60, err: status.Error(codes.Unimplemented, "no")}
+	us.reports.Store(&reports{hub: hub})
+	for range 3 {
+		if _, err := cli.Hear("cam", nil); err == nil {
+			t.Fatal("a refusal was taken for an answer")
+		}
+	}
+	if len(hub.heard) != 1 {
+		t.Errorf("the hub was asked %d times, want once", len(hub.heard))
+	}
+	hub.err = nil
+	if _, err := cli.Motion("cam"); err != nil {
+		t.Errorf("Motion: %v", err)
+	}
+	if reply, _ := us.dispatch(context.Background(), string(upctrl.CommandHear), "secret"); strings.Contains(string(reply), "secret") {
+		t.Errorf("the refusal repeats what was heard: %s", reply)
 	}
 }
 

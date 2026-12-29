@@ -43,6 +43,7 @@ one dial both upstreams share is `bin/cams-agent/dial.go`.
 |---|---|---|
 | `Registrar.Register`, unary | `control` | one call per camera: [its key](#which-name-a-camera-gets), what it emits and what it calls itself, again every `register_period`; a camera the hub refuses is skipped until the next |
 | `Registrar.Report`, unary | `control` | with [`record_motion`](README.md#configuration) alone: a camera's key, when something moves in front of it, and again at a third of the lease the hub answers for as long as it does |
+| `Registrar.Hear`, unary | `control` | with a [`listener`](README.md#configuration) alone, for a camera that can be listened to: its key and what was heard, soon after it was, and every few seconds with nothing; the hub answers what to listen to |
 | `Controller.Control`, a stream the agent opens | `control` | `PLAY` and `STOP`, pushed down by the hub |
 | `Uploader.MediaUpload`, a client stream | `media` | one call per stream being uploaded, with the camera's key in its metadata: the SDP, then the raw RTP and RTCP packets |
 
@@ -80,6 +81,27 @@ compete. Among the profiles of the best encoding on offer, the smallest frame at
 `minSubstreamHeight` tall wins, or the largest when none is that tall, and the token
 breaks a tie, so the order is total and a camera does not change codec between two
 reconnects.
+
+## What it does with the sound
+
+The sound is not relayed: only the video tracks of a stream go to the hub. Where a
+`listener` is configured, a camera agent also reads the microphone, in an RTSP session of
+its own that takes the sound alone (`camagent/microphone.go`), and hands the samples to the
+listener, a program beside the agent (`hearing/` is its client, and
+[listener/README.md](listener/README.md) its protocol). What the listener hears goes to the
+hub with `Registrar.Hear`, and the samples go nowhere else.
+
+* **The hub's answer is the only thing that opens a microphone.** `Hear` answers what the
+  owner wants listened to, and there is no command for it: an agent that has not asked, or
+  has had no answer for a minute, listens to nothing. A camera is asked about only when it
+  has a microphone that can be read and the listener takes it, and that is how the hub
+  knows which cameras can be listened to.
+* **The words are not asked for when they are not wanted.** The listener is told so when
+  the session opens, and transcribes none; words that came anyway are dropped here.
+* **What is heard is at the time it was, by this machine's clock.** The listener counts
+  samples, and a camera's clock drifts, so `soundClock` remembers when each piece arrived.
+* **What is bounded.** 5 s of samples wait for a listener that is late, then are lost, and
+  sent to it as silence; 500 things that were heard wait for a hub that is not there.
 
 ## Which name a camera gets
 
@@ -126,11 +148,12 @@ The internal agents:
 * one for the **upstream** connection to the Hub. It performs the registrations and
   receives the `Play`/`Stop` commands, which it hands to the LAN agent's controller —
   it has no camera of its own, and depends on no other agent. It also carries what the
-  camera agents have to say of motion;
+  camera agents have to say of motion and of what is heard;
 * one for the **LAN** discovery. It is the camera manager: it knows which cameras exist,
   and it creates the camera agents;
 * one per **camera**, created by the LAN agent. Where motion is recorded, it also holds a
-  subscription to its camera's events, whether the camera plays or not.
+  subscription to its camera's events, whether the camera plays or not; and where there is
+  a listener, a session for its microphone, for as long as its owner wants it listened to.
 
 Each agent has a controller structure acting as a client, which owns the wire protocol
 of that agent. `main()` owns the upstream and LAN agents; the LAN agent owns the camera
@@ -153,6 +176,7 @@ commands, PUSH/PULL for the media -- and the dotted one is ownership.
 flowchart LR
   cameras[("cameras")]
   hub[("hub")]
+  listener["listener, on this machine"]
 
   subgraph agent["cams-agent: main runs the upstream and LAN agents as an ensemble"]
     subgraph up["upstream agent"]
@@ -178,7 +202,7 @@ flowchart LR
   timers -- "PING" --> cam
   nics -- "EXIT, on a purge" --> cam
   cam -- "SDP, RTP, RTCP" --> sink
-  cam -- "MOTION" --> reports
+  cam -- "MOTION, HEAR" --> reports
   lan -. "owns" .-> bundle
 
   nics -- "WS-Discovery, ONVIF" --> cameras
@@ -186,8 +210,11 @@ flowchart LR
   cam -- "ONVIF, RTSP" --> cameras
   cameras -- "RTP, RTCP" --> cam
 
+  cam -- "samples" --> listener
+  listener -- "words, noises" --> cam
+
   reg -- "Registrar.Register" --> hub
-  reports -- "Registrar.Report" --> hub
+  reports -- "Registrar.Report, Registrar.Hear" --> hub
   hub -- "Controller.Control" --> ctl
   sink -- "Uploader.MediaUpload" --> hub
 ```
@@ -200,14 +227,16 @@ flowchart LR
 | `bin/cams-agent-cli/` | `cams-agent-cli`, the agent's client: `cam play`, which drives a camera itself, with no hub. It is meant to drive the running agent too, through a local API that nothing off its machine reaches; the agent has none yet. The hub's client is cams-hub's `cams-hub-cli`. |
 | `agentbus/` | The control bus: REQ/REP, one line of text per command. Framing, client side, serving loop. No vocabulary of its own. |
 | `mediabus/` | The data bus: PUSH/PULL, binary media frames. The camera connects, the upstream binds. |
-| `camagent/` | The agent of one camera: the ONVIF query of its media profiles, the RTSP session, pushing the media frames onto the data bus, and what the camera says of motion (`motion.go`). Imported only by `main`. |
+| `camagent/` | The agent of one camera: the ONVIF query of its media profiles, the RTSP session, pushing the media frames onto the data bus, what the camera says of motion (`motion.go`), and its microphone (`microphone.go`, `sound.go`). Imported only by `main`. |
+| `hearing/` | The client of the listener, and its protocol. |
+| `listener/` | The listener itself, in Python: what is heard in the sound of a camera; see [listener/README.md](listener/README.md). |
 | `camctrl/` | The controller of a camera agent, and the vocabulary they exchange. |
 | `lanagent/` | The agent managing the LAN: NIC discovery, the camera registry, the camera lifecycles. Imported only by `main`. |
 | `lanctrl/` | The controller of the LAN agent, and the vocabulary they exchange. |
 | `lan/` | The host's network interfaces, as the system reports them. |
 | `errkind/` | The kinds of failure a caller may branch on, as sentinels to wrap with `%w`. Imports nothing of this module. |
 | `upagent/` | The agent holding the link to the hub: registrations and motions out, `Play`/`Stop` in. Imported only by `main`. |
-| `upctrl/` | The controller of the upstream agent: `PING`, `STATE`, and `MOTION`, which a camera agent sends. |
+| `upctrl/` | The controller of the upstream agent: `PING`, `STATE`, and `MOTION` and `HEAR`, which a camera agent sends. |
 | `transport/` | A raw UDP socket pair, which nothing imports. |
 | `ci/check.sh` | Everything CI checks; see [AGENTS.md](AGENTS.md). |
 | `Dockerfile` | The image of `cams-agent` and `cams-agent-cli`; see [README.md](README.md). |
