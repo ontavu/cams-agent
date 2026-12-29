@@ -40,7 +40,7 @@ missing, and names the file. They are releases of sherpa-onnx, laid out so:
 ```
 voice/silero_vad.onnx
 noises/model.int8.onnx, class_labels_indices.csv
-words/encoder.int8.onnx, decoder.int8.onnx, joiner.int8.onnx, tokens.txt
+words/encoder.int8.onnx, encoder.int8.weights, decoder.int8.onnx, joiner.int8.onnx, tokens.txt
 ```
 
 | Directory | What for | Archive | Size | Licence |
@@ -53,9 +53,34 @@ Another model fits if it is of the same kind. For the words that is a **transduc
 NeMo: it says how sure it is of each token, which is where the confidence comes from.
 Whisper does not, in sherpa-onnx.
 
-**What this costs on a given machine is not measured yet**, nor how well it does on the
-sound of a camera, which is 8 kHz most of the time and comes from across a room. Both are
-to be, before a machine is chosen.
+## What it is worth
+
+Measured on 2026-12-29, with these models. **The room and the camera were simulated**: 22
+sentences of every day in French, said by the synthetic voices of Windows, with the echo of
+a room, a steady background, and G.711 at 8 kHz. People who speak over each other, who
+mumble or who have an accent do worse, and none was tried.
+
+| Where from | Background, below the voice | Wrong words | Reliability shown, median |
+|---|---|---|---|
+| close by | 40 dB | 2 % | 98 |
+| 3 m, 5 m | 20 dB | 9 % | 89 |
+| 3 m, a very weak microphone | 20 dB | 10 % | 56 |
+| 5 m | 10 dB | 27 % | 50 |
+| 5 m | 5 dB | 58 % | 32 |
+| 5 m | as loud as the voice | nothing is heard | |
+
+The reliability is worth something: over all of these, 5 % of the words are wrong in the
+lines at 80 and more, 24 % from 50 to 79, and 48 % below.
+
+The recordings that come with the noise model, through the same camera at 2 m: the smoke
+alarm, the two sirens, the baby and the dog were named, and nothing was made of the cats,
+the water, the whistling, the singing and the laughter, nor of a minute of background.
+**Glass, screams, gunshots, knocks, doorbells and doors were not tried**: there was no
+recording of them.
+
+On one core of a Ryzen 5 5600: 10 ms for the noises of 2 s, 0.54 s for the words of 5 s,
+and 1.4 % of the core for a camera in a quiet place. It holds 920 MB of memory with one
+camera; the models are shared by all of them. **No small machine was tried.**
 
 ## What it does with the sound
 
@@ -66,7 +91,13 @@ to be, before a machine is chosen.
    (`noises.py` says which classes are which noise). A noise is told once, with the surer
    of the two windows it is in, and again every 20 s for as long as it goes on.
 3. When words are wanted, and only then, each sentence somebody says is transcribed once
-   it is over, or after 15 s.
+   it is over, or after 15 s. The model of the noises is asked first whether it is a voice:
+   words are otherwise made of a dog and of a siren.
+
+Silero, which finds the voices, was not taught on the sound of a camera: at 8 kHz there is
+nothing above 4, and with a little noise behind them it then finds nobody at all. What it is
+given has a hiss there, at -60 dB, and is made louder where the microphone is weak
+(`voice.py`). Neither is in what is transcribed.
 
 Each comes with two numbers, from 0 to 100:
 

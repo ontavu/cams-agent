@@ -13,7 +13,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-
 """The noises that have a name in cams-api, and how to find them among the 527
 classes of AudioSet that a tagging model knows."""
 
@@ -46,7 +45,31 @@ NOISES = (
     Noise("BABY_CRY", ("Baby cry, infant cry",)),
 )
 
-CLASSES = frozenset(c for n in NOISES for c in n.classes + n.unless)
+# The classes that are somebody who speaks. A scream is not: it is told as one.
+VOICES = (
+    "Speech",
+    "Male speech, man speaking",
+    "Female speech, woman speaking",
+    "Child speech, kid speaking",
+    "Conversation",
+    "Narration, monologue",
+    "Shout",
+    "Yell",
+    "Children shouting",
+    "Whispering",
+)
+
+# How sure a model has to be that somebody speaks, when something else is surer.
+VOICE_FROM = 0.2
+
+CLASSES = frozenset(c for n in NOISES for c in n.classes + n.unless) | frozenset(VOICES)
+
+
+def spoken(classes):
+    """Whether somebody speaks, in what a model answered: a dog and a siren pass
+    for a voice, and words are then made of them."""
+    surest = max(classes.get(c, 0.0) for c in VOICES)
+    return surest >= VOICE_FROM or surest > max((p for c, p in classes.items() if c not in VOICES), default=0.0)
 
 
 def name(classes):

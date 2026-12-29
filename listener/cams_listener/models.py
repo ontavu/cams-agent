@@ -13,7 +13,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-
 """The models, run by sherpa-onnx on this machine's processor. They are read once,
 when the listener starts, and shared by every camera."""
 
@@ -24,28 +23,18 @@ from pathlib import Path
 
 import numpy as np
 
-from . import noises
+from . import noises, voice
 from .pipeline import Pipeline
 from .sound import RATE
+from .voice import Voice
 
 # How many of the 527 classes an answer names. The one looked for is not always
 # the first: glass that breaks is also "Glass", "Crack" and "Inside, small room".
 CLASSES_TOLD = 12
 
-# What the voice detector reads at once, in samples.
-VOICE_WINDOW = 512
-
-# The longest a sentence may be, in seconds, before it is cut.
-LONGEST_SENTENCE = 15
-
 
 class Models:
-    """What is in a directory:
-
-        voice/silero_vad.onnx
-        noises/model.int8.onnx, class_labels_indices.csv
-        words/encoder.int8.onnx, decoder.int8.onnx, joiner.int8.onnx, tokens.txt
-    """
+    """What is in a directory, which README.md lays out."""
 
     def __init__(self, directory, threads):
         import sherpa_onnx
@@ -103,46 +92,21 @@ class Models:
         result = stream.result
         return result.text, [math.exp(p) for p in result.ys_log_probs]
 
+    def _detector(self):
+        config = self.sherpa.VadModelConfig()
+        config.silero_vad.model = self.voice
+        config.silero_vad.min_silence_duration = 0.6
+        config.silero_vad.min_speech_duration = 0.25
+        config.silero_vad.max_speech_duration = voice.LONGEST_SENTENCE
+        config.silero_vad.window_size = voice.WINDOW
+        config.sample_rate = RATE
+        return self.sherpa.VoiceActivityDetector(config, buffer_size_in_seconds=2 * voice.LONGEST_SENTENCE)
+
     def pipeline(self, words, language):
         """The pipeline of one camera."""
         if not words:
             return Pipeline(tag=self.tag)
-        return Pipeline(tag=self.tag, voice=_Voice(self.sherpa, self.voice), transcribe=self.transcribe, language=language)
-
-
-class _Voice:
-    """Where somebody speaks, in the sound of one camera."""
-
-    def __init__(self, sherpa, model):
-        config = sherpa.VadModelConfig()
-        config.silero_vad.model = model
-        config.silero_vad.min_silence_duration = 0.6
-        config.silero_vad.min_speech_duration = 0.25
-        config.silero_vad.max_speech_duration = LONGEST_SENTENCE
-        config.silero_vad.window_size = VOICE_WINDOW
-        config.sample_rate = RATE
-        self.detector = sherpa.VoiceActivityDetector(config, buffer_size_in_seconds=2 * LONGEST_SENTENCE)
-        self.rest = np.zeros(0, dtype=np.float32)
-
-    def push(self, samples):
-        self.rest = np.concatenate([self.rest, samples])
-        while len(self.rest) >= VOICE_WINDOW:
-            self.detector.accept_waveform(self.rest[:VOICE_WINDOW])
-            self.rest = self.rest[VOICE_WINDOW:]
-        return self._spoken()
-
-    def finish(self):
-        self.detector.flush()
-        return self._spoken()
-
-    def _spoken(self):
-        out = []
-        while not self.detector.empty():
-            piece = self.detector.front
-            # Copied before the detector takes its memory back.
-            out.append((piece.start, np.array(piece.samples, dtype=np.float32)))
-            self.detector.pop()
-        return out
+        return Pipeline(tag=self.tag, voice=Voice(self._detector), transcribe=self.transcribe, language=language)
 
 
 def _there(path):

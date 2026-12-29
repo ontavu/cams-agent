@@ -13,7 +13,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-
 """From the sound of one camera to what is heard in it.
 
 Nothing here knows which models do it: they are handed in, which is also how the
@@ -187,6 +186,9 @@ class Pipeline:
         return out
 
     def _words(self, start, samples):
+        # Asked first: it costs a hundredth of the words.
+        if not noises.spoken(self.tag(samples)):
+            return None
         text, probabilities = self.transcribe(samples)
         text = " ".join(text.split())
         if not any(c.isalnum() for c in text):

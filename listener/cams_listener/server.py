@@ -13,7 +13,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-
 """The protocol, on a local socket: one connection is the sound of one camera.
 README.md describes it."""
 

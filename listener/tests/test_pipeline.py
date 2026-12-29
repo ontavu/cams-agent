@@ -13,7 +13,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-
 import unittest
 
 import numpy as np
@@ -138,7 +137,7 @@ class Voice:
 class TestWords(unittest.TestCase):
     def pipeline(self, *answers):
         answers = iter(answers)
-        return Pipeline(tag=lambda _: {}, voice=Voice(), transcribe=lambda _: next(answers), language="fr")
+        return Pipeline(tag=lambda _: {"Speech": 0.8}, voice=Voice(), transcribe=lambda _: next(answers), language="fr")
 
     def test_words(self):
         p = self.pipeline((" Qui est  là ?", [0.9, 0.9, 0.4]), (" .", [0.1]), ("Moi", [1.0]))
@@ -149,6 +148,24 @@ class TestWords(unittest.TestCase):
         self.assertEqual(who.confidence, 69)
         self.assertEqual((who.quality, who.language, me.confidence), (100, "fr", 100))
         self.assertLess(me.quality, who.quality + 1)
+
+    def test_what_is_not_a_voice_is_not_transcribed(self):
+        def transcribe(_):
+            self.fail("words were looked for in a bark")
+
+        p = Pipeline(tag=lambda _: {"Honk": 0.4, "Speech": 0.1}, voice=Voice(), transcribe=transcribe)
+        self.assertEqual(run(p, place(10, (3, tone(300, 1)))), [])
+
+    def test_spoken(self):
+        for classes, want in (
+            ({}, False),
+            ({"Speech": 0.1}, True),
+            ({"Speech": 0.12, "Siren": 0.5}, False),
+            ({"Speech": 0.3, "Music": 0.8}, True),
+            ({"Shout": 0.5, "Speech": 0.1}, True),
+            ({"Screaming": 0.9}, False),
+        ):
+            self.assertEqual(noises.spoken(classes), want, classes)
 
     def test_certainty(self):
         self.assertEqual(certainty([]), 0)

@@ -13,6 +13,5 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-
 """The listener: what a camera's microphone picks up, in words and in names of
 noises, understood on the machine of the agent. See README.md."""
