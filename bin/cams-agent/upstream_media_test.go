@@ -441,6 +441,74 @@ func TestOnFrame_NoReopenOnceStopping(t *testing.T) {
 	}
 }
 
+// A camera that stops has its upload ended, once; and its next stream opens
+// another, with a session description of its own.
+func TestOnIdle_EndsTheUploadOfAStoppedCamera(t *testing.T) {
+	first, second := &fakeUpload{}, &fakeUpload{}
+	hub := &fakeHub{next: these(first, second)}
+	sink := newTestSink(hub, &fakeClock{})
+
+	sink.onIdle(context.Background())
+	if hub.opens != 0 {
+		t.Fatal("a camera that never streamed had an upload")
+	}
+	mustForward(t, sink, sdpFrame, rtpFrame(1))
+	sink.onIdle(context.Background())
+	sink.onIdle(context.Background())
+	if !first.closed || sink.upload != nil || sink.cnx != nil {
+		t.Fatalf("the upload outlived its stream: ended %v, held %v", first.closed, sink.upload != nil)
+	}
+
+	mustForward(t, sink, sdpFrame, rtpFrame(2))
+	if got, want := sentFrames(second), wantFrames(sdpFrame, rtpFrame(2)); !slices.Equal(got, want) {
+		t.Fatalf("the next stream sent %v, want %v", got, want)
+	}
+	if second.closed {
+		t.Fatal("the next stream's upload was ended with the first")
+	}
+}
+
+// A stream that was only slow goes on: the frame that comes after its upload
+// was ended opens another, as after any other end.
+func TestOnIdle_ASlowStreamGoesOn(t *testing.T) {
+	first, second := &fakeUpload{}, &fakeUpload{}
+	clock := &fakeClock{}
+	sink := newTestSink(&fakeHub{next: these(first, second)}, clock)
+
+	mustForward(t, sink, sdpFrame)
+	clock.advance(streamIdle)
+	sink.onIdle(context.Background())
+	mustForward(t, sink, rtpFrame(1))
+	if got, want := sentFrames(second), wantFrames(sdpFrame, rtpFrame(1)); !slices.Equal(got, want) {
+		t.Fatalf("the stream went on with %v, want %v", got, want)
+	}
+}
+
+// Through a real call: the hub sees the call end as one its agent finished, and
+// not as one that was cut, which is what lets it close the recording.
+func TestOnIdle_TheHubSeesACleanEnd(t *testing.T) {
+	hub := &testHub{ended: make(chan error, 1)}
+	dial, err := newDialer(TLSConfig{}, nil, true)
+	if err != nil {
+		t.Fatalf("newDialer: %v", err)
+	}
+	sink := &grpcMediaSink{camID: "cam-1", endpoint: serveHub(t, hub, nil), dial: dial}
+	mustForward(t, sink, sdpFrame, rtpFrame(1))
+	sink.onIdle(context.Background())
+
+	select {
+	case err := <-hub.ended:
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("the hub saw the upload end with %v, want io.EOF", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the hub never saw the end of the upload")
+	}
+	if _, uploads := hub.seen(); len(uploads) != 1 || len(uploads[0]) != 2 {
+		t.Fatalf("the hub took %v, want one upload of two frames", uploads)
+	}
+}
+
 // What the proxy in front of the hub reads on an upload: the stream, which it
 // checks is bound to this agent, and the account only where the agent names one.
 func TestMediaUpload_CarriesTheStream(t *testing.T) {
@@ -574,5 +642,88 @@ func forwardUntil(t *testing.T, hub *testHub,
 			t.Fatalf("the hub saw %d uploads: %v", len(uploads), uploads)
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// stuckUpload is an upload whose hub never answers its end: as of a real call,
+// only its context or the close of its connection, which it also stands for,
+// releases CloseAndRecv.
+type stuckUpload struct {
+	pb.Uploader_MediaUploadClient
+	ctx    context.Context
+	ending chan struct{} // closed when the agent ends the upload
+	closed chan struct{} // closed with the connection
+}
+
+func newStuckUpload() *stuckUpload {
+	return &stuckUpload{ending: make(chan struct{}), closed: make(chan struct{})}
+}
+
+func (u *stuckUpload) Send(*pb.DownstreamMediaFrame) error { return nil }
+func (u *stuckUpload) CloseSend() error                    { return nil }
+func (u *stuckUpload) Close() error                        { close(u.closed); return nil }
+func (u *stuckUpload) CloseAndRecv() (*pb.None, error) {
+	close(u.ending)
+	select {
+	case <-u.closed:
+		return nil, io.ErrClosedPipe
+	case <-u.ctx.Done():
+		return nil, u.ctx.Err()
+	}
+}
+
+func (u *stuckUpload) open(ctx context.Context) (pb.Uploader_MediaUploadClient, io.Closer, error) {
+	u.ctx = ctx
+	return u, u, nil
+}
+
+// The sink the agent makes ends its upload by itself, on the silence alone.
+func TestNewGrpcMediaSink_EndsAnUploadOnSilence(t *testing.T) {
+	t.Parallel()
+	const url = "inproc://ends-an-upload-on-silence"
+	sink, err := NewGrpcMediaSink("", "cam-1", "", nil, url)
+	if err != nil {
+		t.Fatalf("NewGrpcMediaSink: %v", err)
+	}
+	upload := newStuckUpload()
+	sink.open = upload.open
+
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan struct{})
+	go func() { defer close(served); sink.Run(ctx) }()
+	defer func() { cancel(); <-served }()
+
+	pusher, err := mediabus.DialPush("cam-1", url)
+	if err != nil {
+		t.Fatalf("DialPush: %v", err)
+	}
+	defer func() { _ = pusher.Close() }()
+	if err := pusher.Send(mediabus.FrameSDP, 0, []byte("v=0")); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	select {
+	case <-upload.ending:
+	case <-time.After(streamIdle + 5*time.Second):
+		t.Fatal("the upload outlived its stream")
+	}
+}
+
+// A hub that never answers holds the sink for endTimeout, and no longer.
+func TestOnIdle_AHubThatNeverAnswers(t *testing.T) {
+	t.Parallel()
+	upload := newStuckUpload()
+	sink := &grpcMediaSink{camID: "cam-1", open: upload.open}
+	mustForward(t, sink, sdpFrame, rtpFrame(1))
+
+	done := make(chan struct{})
+	go func() { defer close(done); sink.onIdle(context.Background()) }()
+	select {
+	case <-done:
+	// Not counted from endTimeout, which a wrong value would stretch as well.
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sink still waits for the hub")
+	}
+	if sink.upload != nil || sink.cnx != nil {
+		t.Fatal("the sink still holds the upload")
 	}
 }
