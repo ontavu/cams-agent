@@ -17,6 +17,7 @@ package camagent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -24,7 +25,10 @@ import (
 	"time"
 
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
+	"github.com/ontavu/cams-agent/errkind"
 	"github.com/ontavu/cams-agent/mediabus"
+	"github.com/ontavu/onvif/v2/sdk"
+	"github.com/ontavu/onvif/v2/xsd/onvif"
 )
 
 func sinkTestURL(t *testing.T) string {
@@ -289,4 +293,85 @@ func TestTrackIndex_Empty(t *testing.T) {
 	if got := idx[&description.Media{}]; got != 0 {
 		t.Fatalf("an unknown media indexed as %d", got)
 	}
+}
+
+// silentAppliance is a camera that takes the question of its profiles and stops
+// there. As the SDK does, it then offers what it had said by the time it was no
+// longer waited for, and reports no error.
+type silentAppliance struct {
+	said sdk.MediaProfiles
+}
+
+func (silentAppliance) GetUUID() string { return "silent" }
+
+func (a silentAppliance) MediaProfiles(ctx context.Context) (sdk.MediaProfiles, error) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(10 * time.Second):
+		return sdk.MediaProfiles{}, errors.New("nobody gave up on this camera")
+	}
+	return a.said, nil
+}
+
+// TestQueryMediaUrl_ACameraThatDoesNotAnswer pins that a camera which accepts
+// the ONVIF request and never answers it ends the attempt, so that the next one
+// takes place: nothing below the agent has a timeout of its own.
+func TestQueryMediaUrl_ACameraThatDoesNotAnswer(t *testing.T) {
+	const token onvif.ReferenceToken = "main"
+	video := &sdk.MediaProfile{}
+	video.Uris.Stream.Uri = "rtsp://127.0.0.1/stream"
+
+	for _, tc := range []struct {
+		name string
+		said map[onvif.ReferenceToken]*sdk.MediaProfile
+		want error
+	}{
+		// The cause is said, rather than that the camera has no video.
+		{name: "nothing", said: nil, want: context.DeadlineExceeded},
+		// One profile it does not answer about does not cost the others.
+		{name: "one profile of two", said: map[onvif.ReferenceToken]*sdk.MediaProfile{token: video, "stuck": {}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cam, err := New(silentAppliance{said: sdk.MediaProfiles{Profiles: tc.said}}, sinkTestURL(t), sinkTestURL(t))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			t.Cleanup(func() { _ = cam.Close() })
+			if cam.profilesTimeout < time.Second || cam.profilesTimeout > time.Minute {
+				t.Fatalf("a camera is given %v to say its profiles", cam.profilesTimeout)
+			}
+			cam.profilesTimeout = 20 * time.Millisecond
+
+			u, err := cam.queryMediaUrl(context.Background())
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("error %v, want %v", err, tc.want)
+			}
+			if err == nil && u.Host != "127.0.0.1" {
+				t.Errorf("streams from %v", u)
+			}
+		})
+	}
+}
+
+// TestQueryMediaUrl_NoVideoIsNotATimeout is the other side: a camera that did
+// answer, and offers no video, is reported as such.
+func TestQueryMediaUrl_NoVideoIsNotATimeout(t *testing.T) {
+	cam, err := New(emptyAppliance{}, sinkTestURL(t), sinkTestURL(t))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = cam.Close() })
+
+	if _, err := cam.queryMediaUrl(context.Background()); !errors.Is(err, errkind.ErrNotFound) {
+		t.Fatalf("error %v, want %v", err, errkind.ErrNotFound)
+	}
+}
+
+// emptyAppliance answers at once that it has no profile.
+type emptyAppliance struct{}
+
+func (emptyAppliance) GetUUID() string { return "empty" }
+
+func (emptyAppliance) MediaProfiles(context.Context) (sdk.MediaProfiles, error) {
+	return sdk.MediaProfiles{}, nil
 }

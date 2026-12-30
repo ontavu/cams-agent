@@ -26,6 +26,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/ontavu/cams-agent/agentbus"
 	"github.com/ontavu/cams-agent/camctrl"
@@ -75,6 +76,10 @@ type Agent struct {
 	group swarm.Swarm
 
 	flagRetry bool
+
+	// profilesTimeout is the constant of that name, a field so that a test need
+	// not wait for it.
+	profilesTimeout time.Duration
 }
 
 // Option tunes an Agent at construction.
@@ -118,6 +123,8 @@ func New(appliance Appliance, bindURL, mediaURL string, opts ...Option) (*Agent,
 		onvifClient: appliance,
 		state:       camctrl.StateOff,
 		flagRetry:   true,
+
+		profilesTimeout: profilesTimeout,
 	}
 	for _, opt := range opts {
 		opt(cam)
