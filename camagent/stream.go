@@ -36,13 +36,24 @@ import (
 	"github.com/ontavu/cams-go-utils/utils"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
-	"golang.org/x/sync/errgroup"
 )
 
 const (
 	rtspReadTimeout  = 5 * time.Second
 	rtspWriteTimeout = 5 * time.Second
 )
+
+// profilesTimeout bounds the ONVIF exchanges that open an attempt: the profiles,
+// then where each of them streams from, which are asked together. The HTTP
+// client under the appliance has no timeout of its own, so a camera that takes
+// the question and never answers would otherwise hold that one attempt for as
+// long as somebody wants to see it.
+const profilesTimeout = 15 * time.Second
+
+// maxMedias bounds the medias of one description. A camera has a video, perhaps
+// its sound and its metadata; each video is set up, at the cost of an exchange
+// and of two UDP ports, and gortsplib takes a description that names thousands.
+const maxMedias = 16
 
 // retryPeriod is the pause between two attempts at a camera. It exists to keep
 // a stream that fails instantly from becoming a busy loop: a media bus with no
@@ -217,6 +228,10 @@ func (cam *Agent) runStreamOnce(ctx context.Context) error {
 
 	cam.debug().Str("url", sourceUrl.Host).Msg("cam streaming")
 
+	// A camera may send nothing but packets that cannot be read: the first one
+	// says what is wrong, and the others are counted.
+	var undecodable atomic.Uint64
+
 	// A client is single-use: following a redirection rewrites its Scheme and
 	// its Host, so reusing one would carry the target of the previous attempt.
 	// Its dialer is single-use for the same reason, and it is what keeps the
@@ -235,7 +250,9 @@ func (cam *Agent) runStreamOnce(ctx context.Context) error {
 			cam.debug().Uint64("lost", lost).Msg("rtp packets lost")
 		},
 		OnDecodeError: func(err error) {
-			cam.warn(err).Msg("rtsp decode")
+			if undecodable.Add(1) == 1 {
+				cam.warn(err).Msg("rtsp decode")
+			}
 		},
 	}
 
@@ -245,9 +262,21 @@ func (cam *Agent) runStreamOnce(ctx context.Context) error {
 	// Closing is also what tears the session down at the camera.
 	defer client.Close()
 
+	// The client knows nothing about contexts: closing it is what releases a
+	// call to it, the exchanges below as much as the Wait at the end. It is
+	// watched from here, so that a camera which stopped answering half-way does
+	// not hold a PAUSE. The callbacks below cancel streamCtx too, when the
+	// upstream breaks.
+	streamCtx, stopStream := context.WithCancel(ctx)
+	defer stopStream()
+	context.AfterFunc(streamCtx, client.Close)
+
 	desc, sdpResp, err := client.Describe(sourceUrl)
 	if err != nil {
 		return fmt.Errorf("describe: %w", err)
+	}
+	if n := len(desc.Medias); n > maxMedias {
+		return fmt.Errorf("description of %d medias %w: more than %d", n, errkind.ErrNotValid, maxMedias)
 	}
 	sdp := string(sdpResp.Body)
 	cam.debug().
@@ -255,11 +284,6 @@ func (cam *Agent) runStreamOnce(ctx context.Context) error {
 		Str("sdp", sdp).
 		Interface("medias", desc.Medias).
 		Msg("streams described")
-
-	// The stream context is created here rather than just before Play, because
-	// the callbacks below cancel it when the upstream breaks.
-	streamCtx, stopStream := context.WithCancel(ctx)
-	defer stopStream()
 
 	// Prepare the upstream side. A synchronous dial means an upstream that has
 	// stopped is reported now instead of swallowing a stream's worth of frames.
@@ -323,27 +347,16 @@ func (cam *Agent) runStreamOnce(ctx context.Context) error {
 		return fmt.Errorf("play: %w", err)
 	}
 
-	g, gctx := errgroup.WithContext(streamCtx)
-
-	// The client knows nothing about contexts: closing it is what releases the
-	// call to Wait below.
-	g.Go(func() error {
-		<-gctx.Done()
-		client.Close()
-		return nil
-	})
-	// Whichever of the session and the upstream ends first stops the other.
-	g.Go(func() error {
-		defer stopStream()
-		return client.Wait()
-	})
-
-	err = g.Wait()
+	err = client.Wait()
 
 	if dropped := sink.droppedRTP.Load(); dropped > 0 {
 		cam.debug().Uint64("rtp", dropped).
 			Uint64("rtcp", sink.droppedRTCP.Load()).
 			Msg("packets dropped, upstream too slow")
+	}
+
+	if n := undecodable.Load(); n > 0 {
+		cam.debug().Uint64("undecodable", n).Msg("packets that could not be read")
 	}
 
 	// A deliberate Close is the ordinary way out, not a failure.
@@ -367,12 +380,19 @@ func (cam *Agent) queryMediaUrl(ctx context.Context) (*base.URL, error) {
 	// come back reconfigured -- another encoder, another resolution -- and the
 	// only way to notice is to look. Nothing here is cached, and the SDK caches
 	// nothing either: sdk.deviceWrapper holds a client and no profile state.
-	offered, err := cam.onvifClient.MediaProfiles(ctx)
+	askCtx, cancel := context.WithTimeout(ctx, cam.profilesTimeout)
+	defer cancel()
+	offered, err := cam.onvifClient.MediaProfiles(askCtx)
 	if err != nil {
 		return nil, fmt.Errorf("profiles: %w", err)
 	}
 	chosen, ok := chooseProfile(videoProfilesOf(offered))
 	if !ok {
+		// The SDK answers with what it obtained, and no error: a camera that
+		// did not answer in time offers nothing, like one that has no video.
+		if err := askCtx.Err(); err != nil {
+			return nil, fmt.Errorf("profiles: %w", err)
+		}
 		return nil, fmt.Errorf("no ONVIF profile offering a video stream %w", errkind.ErrNotFound)
 	}
 	cam.debug().
