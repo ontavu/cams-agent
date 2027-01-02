@@ -8,6 +8,9 @@
 *.out
 *.prof
 
+# What Python compiles beside the listener.
+__pycache__/
+
 # A workspace belongs to whoever develops several modules together, never to
 # this repository.
 go.work

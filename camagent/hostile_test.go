@@ -17,6 +17,7 @@ package camagent_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -24,7 +25,9 @@ import (
 	"time"
 
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
+	"github.com/ontavu/cams-agent/camagent"
 	"github.com/ontavu/cams-agent/camctrl"
+	"github.com/ontavu/cams-agent/errkind"
 	"github.com/ontavu/cams-agent/mediabus"
 	"github.com/pion/rtp"
 )
@@ -259,5 +262,69 @@ func TestStream_TheUpstreamEndsTheSession(t *testing.T) {
 	waitForLog(t, logs, "cam stream aborted")
 	if !strings.Contains(logs.String(), `"upstream: `) {
 		t.Errorf("the attempt ended without saying why; the log:\n%.3000s", logs)
+	}
+}
+
+// microphoneAt is the microphone of the camera that answers there.
+func microphoneAt(t *testing.T, addr string) camagent.Microphone {
+	t.Helper()
+	agent, err := camagent.New(&fakeAppliance{uuid: "cam", uri: "rtsp://" + addr + "/stream"},
+		fmt.Sprintf("inproc://cams/test/%s-%d", addr, time.Now().UnixNano()), mediaEndpoint(t))
+	if err != nil {
+		t.Fatalf("camagent.New: %v", err)
+	}
+	return camagent.MicrophoneOf(agent)
+}
+
+// TestMicrophone_ADescriptionOfTooManyMediasIsRefused: a camera is held to the same limits whether it is its video or its sound that
+// is asked for.
+func TestMicrophone_ADescriptionOfTooManyMediasIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		medias int
+		want   error
+	}{
+		{medias: 16, want: errkind.ErrNotFound}, // videos, and no sound
+		{medias: 17, want: errkind.ErrNotValid},
+	} {
+		camera := newFakeRTSP(t, describingMedias(tc.medias))
+		if _, err := microphoneAt(t, camera.addr).Check(t.Context()); !errors.Is(err, tc.want) {
+			t.Errorf("a description of %d medias: %v, want %v", tc.medias, err, tc.want)
+		}
+	}
+}
+
+func TestMicrophone_AFloodOfBadPacketsIsOneLogLine(t *testing.T) {
+	const flood = 500
+
+	logs := captureLogs(t)
+	camera := newFakeRTSP(t, func(f *fakeRTSP, req *base.Request) base.Response {
+		res := playing(f, req)
+		if req.Method == base.Describe {
+			res.Body = []byte("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=fake\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\n" +
+				"m=audio 0 RTP/AVP 0\r\na=control:trackID=0\r\n")
+		}
+		return res
+	})
+	camera.after = func(conn net.Conn, req *base.Request) {
+		if req.Method != base.Play {
+			return
+		}
+		// One byte is no RTP packet.
+		bad, err := base.InterleavedFrame{Channel: 0, Payload: []byte{0}}.Marshal()
+		if err != nil {
+			t.Errorf("marshal: %v", err)
+		}
+		_, _ = conn.Write([]byte(strings.Repeat(string(bad), flood)))
+		conn.Close()
+	}
+
+	if err := microphoneAt(t, camera.addr).Follow(t.Context(), func(camagent.Samples) {}); err == nil {
+		t.Error("the camera hung up, and nothing says so")
+	}
+	if n := strings.Count(logs.String(), "rtsp decode"); n != 1 {
+		t.Errorf("%d bad packets made %d log lines, want 1", flood, n)
+	}
+	if want := fmt.Sprintf(`"undecodable":%d`, flood); !strings.Contains(logs.String(), want) {
+		t.Errorf("%s is not in the log:\n%.2000s", want, logs)
 	}
 }

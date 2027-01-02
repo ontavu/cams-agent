@@ -4,8 +4,9 @@ go 1.26.7
 
 require (
 	github.com/bluenviron/gortsplib/v5 v5.6.4
+	github.com/bluenviron/mediacommon/v2 v2.9.3
 	github.com/jfsmig/go-bags v0.3.0
-	github.com/ontavu/cams-api v1.5.1-0.20261228230724-35a4eb3324f3
+	github.com/ontavu/cams-api v1.5.1-0.20261229001023-71329220e5b9
 	github.com/ontavu/cams-go-utils v0.6.1
 	github.com/ontavu/go-swarm v0.1.0
 	github.com/ontavu/go-wsd/v2 v2.0.0
@@ -21,7 +22,6 @@ require (
 
 require (
 	github.com/beevik/etree v1.8.0 // indirect
-	github.com/bluenviron/mediacommon/v2 v2.9.3 // indirect
 	github.com/gofrs/uuid v4.4.0+incompatible // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/gorilla/websocket v1.5.3 // indirect

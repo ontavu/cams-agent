@@ -219,26 +219,19 @@ func (sink *mediaSink) Err() error {
 	return nil
 }
 
-func (cam *Agent) runStreamOnce(ctx context.Context) error {
-	// Prepare the camera RTSP side
-	sourceUrl, err := cam.queryMediaUrl(ctx)
-	if err != nil {
-		return fmt.Errorf("queryMediaUrl: %w", err)
-	}
-
-	cam.debug().Str("url", sourceUrl.Host).Msg("cam streaming")
-
-	// A camera may send nothing but packets that cannot be read: the first one
-	// says what is wrong, and the others are counted.
-	var undecodable atomic.Uint64
-
-	// A client is single-use: following a redirection rewrites its Scheme and
-	// its Host, so reusing one would carry the target of the previous attempt.
-	// Its dialer is single-use for the same reason, and it is what keeps the
-	// credentials sourceUrl carries from following a redirection elsewhere.
-	client := &gortsplib.Client{
-		Scheme:        sourceUrl.Scheme,
-		Host:          sourceUrl.Host,
+// rtspClient makes the client of one attempt at a camera's stream, and the count
+// of the packets it could not read: a camera may send nothing else, so the first
+// one says what is wrong, and the others are counted.
+//
+// A client is single-use: following a redirection rewrites its Scheme and its
+// Host, so reusing one would carry the target of the previous attempt. Its
+// dialer is single-use for the same reason, and it is what keeps the credentials
+// source carries from following a redirection elsewhere.
+func (cam *Agent) rtspClient(source *base.URL) (*gortsplib.Client, *atomic.Uint64) {
+	undecodable := new(atomic.Uint64)
+	return &gortsplib.Client{
+		Scheme:        source.Scheme,
+		Host:          source.Host,
 		DialContext:   (&pinnedDialer{}).DialContext,
 		ReadTimeout:   rtspReadTimeout,
 		WriteTimeout:  rtspWriteTimeout,
@@ -254,8 +247,31 @@ func (cam *Agent) runStreamOnce(ctx context.Context) error {
 				cam.warn(err).Msg("rtsp decode")
 			}
 		},
+	}, undecodable
+}
+
+// describe asks the camera what it streams, and refuses more than maxMedias.
+func describe(client *gortsplib.Client, source *base.URL) (*description.Session, *base.Response, error) {
+	desc, res, err := client.Describe(source)
+	if err != nil {
+		return nil, nil, fmt.Errorf("describe: %w", err)
+	}
+	if n := len(desc.Medias); n > maxMedias {
+		return nil, nil, fmt.Errorf("description of %d medias %w: more than %d", n, errkind.ErrNotValid, maxMedias)
+	}
+	return desc, res, nil
+}
+
+func (cam *Agent) runStreamOnce(ctx context.Context) error {
+	// Prepare the camera RTSP side
+	sourceUrl, err := cam.queryMediaUrl(ctx)
+	if err != nil {
+		return fmt.Errorf("queryMediaUrl: %w", err)
 	}
 
+	cam.debug().Str("url", sourceUrl.Host).Msg("cam streaming")
+
+	client, undecodable := cam.rtspClient(sourceUrl)
 	if err = client.Start(); err != nil {
 		return fmt.Errorf("start: %w", err)
 	}
@@ -271,12 +287,9 @@ func (cam *Agent) runStreamOnce(ctx context.Context) error {
 	defer stopStream()
 	context.AfterFunc(streamCtx, client.Close)
 
-	desc, sdpResp, err := client.Describe(sourceUrl)
+	desc, sdpResp, err := describe(client, sourceUrl)
 	if err != nil {
-		return fmt.Errorf("describe: %w", err)
-	}
-	if n := len(desc.Medias); n > maxMedias {
-		return fmt.Errorf("description of %d medias %w: more than %d", n, errkind.ErrNotValid, maxMedias)
+		return err
 	}
 	sdp := string(sdpResp.Body)
 	cam.debug().
@@ -375,7 +388,27 @@ func (cam *Agent) runStreamOnce(ctx context.Context) error {
 	return err
 }
 
+// queryMediaUrl is where to stream the camera from, and notes what it produces.
 func (cam *Agent) queryMediaUrl(ctx context.Context) (*base.URL, error) {
+	chosen, source, err := cam.chooseStream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Recorded here rather than after Describe, because this is what was asked
+	// for: what the camera then sends is checked by the hub, which parses the
+	// description it receives.
+	cam.noteMedia(camctrl.Media{
+		Encoding:  camctrl.ParseEncoding(chosen.encoding),
+		Width:     chosen.width,
+		Height:    chosen.height,
+		GopLength: chosen.gop,
+	})
+	return source, nil
+}
+
+// chooseStream asks the camera for its profiles, and picks one, with the URL of
+// its stream and the credentials in it.
+func (cam *Agent) chooseStream(ctx context.Context) (videoProfile, *base.URL, error) {
 	// Asked again on every attempt, deliberately. A camera that reboots may
 	// come back reconfigured -- another encoder, another resolution -- and the
 	// only way to notice is to look. Nothing here is cached, and the SDK caches
@@ -384,16 +417,16 @@ func (cam *Agent) queryMediaUrl(ctx context.Context) (*base.URL, error) {
 	defer cancel()
 	offered, err := cam.onvifClient.MediaProfiles(askCtx)
 	if err != nil {
-		return nil, fmt.Errorf("profiles: %w", err)
+		return videoProfile{}, nil, fmt.Errorf("profiles: %w", err)
 	}
 	chosen, ok := chooseProfile(videoProfilesOf(offered))
 	if !ok {
 		// The SDK answers with what it obtained, and no error: a camera that
 		// did not answer in time offers nothing, like one that has no video.
 		if err := askCtx.Err(); err != nil {
-			return nil, fmt.Errorf("profiles: %w", err)
+			return videoProfile{}, nil, fmt.Errorf("profiles: %w", err)
 		}
-		return nil, fmt.Errorf("no ONVIF profile offering a video stream %w", errkind.ErrNotFound)
+		return videoProfile{}, nil, fmt.Errorf("no ONVIF profile offering a video stream %w", errkind.ErrNotFound)
 	}
 	cam.debug().
 		Str("profile", chosen.token).
@@ -404,26 +437,16 @@ func (cam *Agent) queryMediaUrl(ctx context.Context) (*base.URL, error) {
 		Str("uri", chosen.uri).
 		Msg("PROFILE")
 
-	// Recorded here rather than after Describe, because this is what was asked
-	// for: what the camera then sends is checked by the hub, which parses the
-	// description it receives.
-	cam.noteMedia(camctrl.Media{
-		Encoding:  camctrl.ParseEncoding(chosen.encoding),
-		Width:     chosen.width,
-		Height:    chosen.height,
-		GopLength: chosen.gop,
-	})
-
 	// Parsed before the credentials go in, never after: a parse error quotes
 	// the URL it was given, and that error is logged.
 	sourceUrl, err := base.ParseURL(chosen.uri)
 	if err != nil {
-		return nil, fmt.Errorf("parse: %w", err)
+		return videoProfile{}, nil, fmt.Errorf("parse: %w", err)
 	}
 	cam.credentialled(sourceUrl)
 
 	cam.debug().Str("source", redacted(sourceUrl)).Msg("STREAM")
-	return sourceUrl, nil
+	return chosen, sourceUrl, nil
 }
 
 // credentialled puts the camera's credentials where gortsplib looks for them,

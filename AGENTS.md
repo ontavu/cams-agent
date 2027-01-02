@@ -16,6 +16,9 @@ tree. `.github/workflows/ci.yml` runs it, and builds the image in a job of its o
 image is the one check the script cannot run, since it needs Docker; add any other check
 to the script, never to the workflow alone.
 
+The script needs Python 3 and numpy too, for the tests of [the listener](listener/README.md),
+and none of its models.
+
 The `go` line of `go.mod` is the language floor. CI and the image build with the release
 pinned in `.github/workflows/ci.yml` and in the `Dockerfile`, and the two pins move
 together. Keep the floor at or below that, and do not raise it past the locally installed
@@ -62,6 +65,19 @@ beside `--insecure`. **A key is a path, the token a path or an environment varia
 camera's password an environment variable**, never a flag's value, and none of them
 reaches a log or an error message: the token is held as cams-go-utils'
 `utils.BearerToken`, which never prints.
+
+## What a microphone picks up
+
+* **The sound stays on the machine.** `hearing.New` and the listener's `bind` each refuse
+  an address another machine could reach, a name included, and neither has a setting that
+  allows it. Nothing writes samples to a disk.
+* **What was heard reaches the hub, and nothing else.** Never a log, at any level, nor an
+  error message: an error about a line or an argument says what is wrong with it and does
+  not quote it, on either side. A name of a noise is no better than a word there.
+* **Only an answer of the hub opens a microphone**, and nothing remembers one across a
+  restart or past `soundGrace`.
+* **The protocol has a version**, and [listener/README.md](listener/README.md) is where it
+  is written, since the two programs are not always updated together.
 
 ## The agents talk over the bus, not through each other
 

@@ -195,6 +195,9 @@ func loadConfig(flags agentFlags) (AgentConfig, error) {
 			cfg.UpstreamControl.Address)
 	}
 
+	if err := cfg.resolveListener(); err != nil {
+		return cfg, err
+	}
 	if err := cfg.resolveCredential(flags.insecure); err != nil {
 		return cfg, err
 	}
@@ -217,8 +220,8 @@ type cameraBundle struct {
 	agent *camagent.Agent
 	sink  *grpcMediaSink
 
-	// upstream is what the agent tells the hub of a motion through. Nil unless
-	// the configuration has motion recorded.
+	// upstream is what the agent tells the hub of a motion, and of what is
+	// heard, through. Nil unless the configuration has either.
 	upstream *upctrl.Client
 }
 
@@ -284,14 +287,19 @@ func newCameraFactory(cfg AgentConfig, dial upagent.Dialer) lanagent.CameraFacto
 		// LAN agent this factory is given to, and is bound by the time a camera
 		// is learned.
 		var upstream *upctrl.Client
-		if cfg.RecordMotion {
+		if cfg.RecordMotion || cfg.hearing != nil {
 			if upstream, err = upctrl.New(upBusURL); err != nil {
 				if cerr := sink.Close(); cerr != nil {
 					utils.Logger.Warn().Err(cerr).Str("cam", camID).Msg("media sink close")
 				}
 				return nil, nil, fmt.Errorf("upstream controller: %w", err)
 			}
-			options = append(options, camagent.WithMotion(camagent.EventsFromSDK(appliance), upstream))
+			if cfg.RecordMotion {
+				options = append(options, camagent.WithMotion(camagent.EventsFromSDK(appliance), upstream))
+			}
+			if cfg.hearing != nil {
+				options = append(options, camagent.WithSound(cfg.hearing, cfg.Language, upstream))
+			}
 		}
 
 		// The agent binds too, so the controller below can dial right away. The

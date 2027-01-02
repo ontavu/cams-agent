@@ -58,10 +58,11 @@ type registrar interface {
 	Register(ctx context.Context, in *pb.RegisterRequest, opts ...grpc.CallOption) (*pb.None, error)
 }
 
-// reporter is the hub's report of what happens in front of a camera, the other
-// part of pb.RegistrarClient.
+// reporter is the hub's report of what happens near a camera, the other part of
+// pb.RegistrarClient.
 type reporter interface {
 	Report(ctx context.Context, in *pb.ReportRequest, opts ...grpc.CallOption) (*pb.ReportAnswer, error)
+	Hear(ctx context.Context, in *pb.HearRequest, opts ...grpc.CallOption) (*pb.HearAnswer, error)
 }
 
 // Agent keeps the connection to the hub's control plane.
@@ -96,8 +97,9 @@ type reports struct {
 
 	// unsupported says that this hub takes none: it is older than the method,
 	// and is not asked again before the next connection, which may reach
-	// another. Touched by the bus handler alone.
-	unsupported bool
+	// another. deaf says the same of what is heard. Both are touched by the bus
+	// handler alone.
+	unsupported, deaf bool
 }
 
 // New builds the agent and binds its bus endpoint at bindURL.
@@ -191,8 +193,8 @@ func (us *Agent) dispatch(ctx context.Context, verb, arg string) (reply []byte, 
 		utils.Logger.Warn().Err(err).Str("verb", verb).Msg("up bus command")
 		return agentbus.EncodeErr(err), false
 	}
-	if (arg != "") != (cmd == upctrl.CommandMotion) {
-		return agentbus.EncodeErr(fmt.Errorf("argument %q to %s %w", arg, verb, errkind.ErrNotValid)), false
+	if takes := cmd == upctrl.CommandMotion || cmd == upctrl.CommandHear; (arg != "") != takes {
+		return agentbus.EncodeErr(fmt.Errorf("argument of %d bytes to %s %w", len(arg), verb, errkind.ErrNotValid)), false
 	}
 
 	switch cmd {
@@ -201,13 +203,19 @@ func (us *Agent) dispatch(ctx context.Context, verb, arg string) (reply []byte, 
 	case upctrl.CommandState:
 		return agentbus.EncodeOK(string(us.State())), false
 	case upctrl.CommandMotion:
-		// The one verb that waits on the hub, and so holds the others back, for
-		// upctrl.ReportTimeout at most.
+		// This one and the next wait on the hub, and so hold the others back,
+		// for upctrl.ReportTimeout at most.
 		lease, err := us.reportMotion(ctx, arg)
 		if err != nil {
 			return agentbus.EncodeErr(err), false
 		}
 		return agentbus.EncodeOK(upctrl.EncodeLease(lease)), false
+	case upctrl.CommandHear:
+		wanted, err := us.tellHeard(ctx, arg)
+		if err != nil {
+			return agentbus.EncodeErr(err), false
+		}
+		return agentbus.EncodeOK(wanted), false
 	default:
 		// ParseCommand accepted it, so this package is missing a case.
 		err := fmt.Errorf("command %q %w", string(cmd), errkind.ErrNotSupported)
@@ -246,6 +254,77 @@ func (us *Agent) reportMotion(ctx context.Context, camID string) (time.Duration,
 		return 0, fmt.Errorf("report: %w", err)
 	}
 	return time.Duration(answer.GetLeaseSeconds()) * time.Second, nil
+}
+
+// tellHeard tells the hub what was heard near a camera, and returns what its
+// owner wants listened to, as the bus carries it.
+//
+// What was heard is in no log and in no error, here as everywhere.
+func (us *Agent) tellHeard(ctx context.Context, arg string) (string, error) {
+	camID, sounds, err := upctrl.ParseHear(arg)
+	if err != nil {
+		return "", err
+	}
+	link := us.reports.Load()
+	if link == nil {
+		return "", fmt.Errorf("a link to the hub %w", errkind.ErrNotFound)
+	}
+	if link.deaf {
+		return "", fmt.Errorf("what is heard, to this hub %w", errkind.ErrNotSupported)
+	}
+
+	request := &pb.HearRequest{Id: &pb.StreamId{User: us.cfg.User, Stream: camID}}
+	for _, s := range sounds {
+		if sound, ok := soundToPB(s); ok {
+			request.Sounds = append(request.Sounds, sound)
+		}
+	}
+	ctx = wire.WithSession(WithAccount(metadata.NewOutgoingContext(ctx, metadata.MD{}), us.cfg.User))
+	ctx, cancel := context.WithTimeout(ctx, upctrl.ReportTimeout)
+	defer cancel()
+	answer, err := link.hub.Hear(ctx, request)
+	if status.Code(err) == codes.Unimplemented {
+		link.deaf = true
+		utils.Logger.Warn().Msg("the hub is told nothing of what is heard: it is older than this agent, and nothing is listened to")
+	}
+	if err != nil {
+		return "", fmt.Errorf("hear: %w", err)
+	}
+	return upctrl.EncodeWanted(upctrl.Wanted{
+		Listening: listeningOf(answer.GetListening()),
+		Ask:       max(time.Duration(answer.GetAskSeconds()), 1) * time.Second,
+	})
+}
+
+// listeningOf reads what the hub wants. What this revision does not know is
+// nothing: it would not be what the owner agreed to.
+func listeningOf(l pb.Listening) upctrl.Listening {
+	switch l {
+	case pb.Listening_LISTENING_NOISES:
+		return upctrl.ListeningNoises
+	case pb.Listening_LISTENING_ALL:
+		return upctrl.ListeningAll
+	default:
+		return upctrl.ListeningOff
+	}
+}
+
+// soundToPB is a sound on the wire, if the contract has a name for it.
+func soundToPB(s upctrl.Heard) (*pb.HeardSound, bool) {
+	out := &pb.HeardSound{
+		Id:         s.ID,
+		AtUnixMs:   s.At.UnixMilli(),
+		DurationMs: uint32(min(max(s.Lasted, 0), time.Hour) / time.Millisecond),
+		Confidence: uint32(max(s.Confidence, 0)),
+		Quality:    uint32(max(s.Quality, 0)),
+	}
+	if s.Text != "" {
+		out.What = &pb.HeardSound_Speech{Speech: &pb.Speech{Text: s.Text, Language: s.Language}}
+		return out, true
+	}
+	noise, ok := pb.Noise_value["NOISE_"+s.Noise]
+	out.What = &pb.HeardSound_Noise{Noise: pb.Noise(noise)}
+	return out, ok && noise != 0
 }
 
 // connectAndServe holds one connection to the hub for as long as it lasts.

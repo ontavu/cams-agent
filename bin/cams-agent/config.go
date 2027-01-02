@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/ontavu/cams-agent/errkind"
+	"github.com/ontavu/cams-agent/hearing"
 	"github.com/ontavu/cams-agent/lanagent"
 	"github.com/ontavu/cams-agent/upagent"
 	"github.com/ontavu/cams-go-utils/utils"
@@ -152,6 +153,19 @@ type AgentConfig struct {
 	// for: until then nothing leaves the LAN that a person did not ask to see.
 	RecordMotion bool `json:"record_motion"`
 
+	// Listener is where the program that understands sound is, on this machine:
+	// "unix:<path>", or a loopback address and a port. Each camera with a
+	// microphone is then listened to once its owner says so on the hub. Empty
+	// listens to nothing, whatever the hub says.
+	Listener string `json:"listener"`
+
+	// hearing is the way to it, once read by resolveListener.
+	hearing *hearing.Client
+
+	// Language is the one spoken in front of the cameras, as a BCP 47 tag, which
+	// the listener is told. Empty leaves it to the listener.
+	Language string `json:"language"`
+
 	Interfaces []string       `json:"interfaces"`
 	Cameras    []CameraConfig `json:"cameras"`
 
@@ -217,6 +231,20 @@ const (
 // reasons: a token on a command line is visible in ps, and a container is handed
 // its secrets as environment. The configuration names a file instead.
 const EnvAgentToken = "CAMS_AGENT_TOKEN"
+
+// resolveListener reads where the listener is. One that is not on this machine
+// stops the agent when it starts, and not the day somebody asks to listen.
+func (cfg *AgentConfig) resolveListener() error {
+	if cfg.Listener == "" {
+		return nil
+	}
+	client, err := hearing.New(cfg.Listener)
+	if err != nil {
+		return err
+	}
+	cfg.hearing = client
+	return nil
+}
 
 // LoadEnv applies what the environment says, over whatever is already there.
 //

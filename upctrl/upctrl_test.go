@@ -25,7 +25,7 @@ import (
 )
 
 func TestParseCommand_RoundTrip(t *testing.T) {
-	for _, cmd := range []Command{CommandPing, CommandState, CommandMotion} {
+	for _, cmd := range []Command{CommandPing, CommandState, CommandMotion, CommandHear} {
 		t.Run(string(cmd), func(t *testing.T) {
 			got, err := ParseCommand(string(cmd))
 			if err != nil {
@@ -116,6 +116,28 @@ func TestLease(t *testing.T) {
 		if got, err := ParseLease(token); err == nil {
 			t.Errorf("ParseLease(%q) = %v, want an error", token, got)
 		}
+	}
+}
+
+// What to listen to crosses the bus whole, and what is not understood is an
+// error, which listens to nothing.
+func TestWanted(t *testing.T) {
+	for _, wanted := range []Wanted{{ListeningOff, time.Second}, {ListeningNoises, 20 * time.Second}, {ListeningAll, time.Minute}} {
+		arg, err := EncodeWanted(wanted)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := ParseWanted(arg); err != nil || got != wanted {
+			t.Errorf("%+v came back as %+v (%v)", wanted, got, err)
+		}
+	}
+	for _, token := range []string{"", "ALL", `{}`, `{"listening":"ALL"}`, `{"listening":"EVERYTHING","ask":1}`, `{"ask":1}`} {
+		if got, err := ParseWanted(token); err == nil {
+			t.Errorf("ParseWanted(%q) = %+v, want an error", token, got)
+		}
+	}
+	if _, _, err := ParseHear(`{"sounds":[{"text":"secret"}]}`); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Errorf("what is heard near no camera: %v", err)
 	}
 }
 

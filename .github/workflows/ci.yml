@@ -17,7 +17,7 @@ concurrency:
 jobs:
   # The checks live in ci/check.sh. No protoc and no C++ toolchain: the bindings
   # come from cams-api, by its tag, so a stock runner and the Go toolchain are
-  # all this needs.
+  # all this needs, and numpy for the listener's tests.
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -27,6 +27,8 @@ jobs:
         with:
           # The release the Dockerfile builds with: the two move together.
           go-version: '1.27.5'
+      # What the tests of the listener need, and all they do.
+      - run: sudo apt-get update && sudo apt-get install --yes python3-numpy
       - run: ./ci/check.sh
 
   # The image, built from the Dockerfile at the root. Its last check runs both
