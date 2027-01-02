@@ -75,6 +75,10 @@ type Agent struct {
 	// running, which includes every camera the hub never asked to play.
 	group swarm.Swarm
 
+	// motion listens to what the camera says of motion, for as long as the agent
+	// runs and whatever the state above. Nil unless WithMotion was given.
+	motion *motionWatch
+
 	flagRetry bool
 
 	// profilesTimeout is the constant of that name, a field so that a test need
@@ -166,6 +170,13 @@ func (cam *Agent) Run(ctx context.Context) {
 		cam.stopGroup()
 		cam.state = camctrl.StateOff
 	}()
+
+	if cam.motion != nil {
+		watch := swarm.New(ctx)
+		defer watch.Wait()
+		defer watch.Cancel()
+		watch.Run(func(c context.Context) { cam.motion.run(c, cam.id) })
+	}
 
 	// Serve calls the handler one request at a time, from this goroutine, so
 	// the state machine below stays the sole owner of the state and needs no

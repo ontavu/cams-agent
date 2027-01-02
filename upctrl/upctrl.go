@@ -16,15 +16,16 @@
 // Package upctrl is the controller of the upstream agent: the client structure
 // through which the rest of the process asks about the connection to the hub.
 //
-// Its vocabulary is deliberately thin. Nothing inside the process commands the
-// upstream agent -- its orders arrive from the hub over gRPC -- so what is left
-// is introspection: whether the link is up, and whether the agent is answering
-// at all.
+// Its vocabulary is deliberately thin. Its orders arrive from the hub over gRPC,
+// so what is left is introspection -- whether the link is up, and whether the
+// agent is answering at all -- and the one thing a camera has to tell the hub of
+// its own accord: that something moves in front of it.
 package upctrl
 
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/ontavu/cams-agent/agentbus"
@@ -42,6 +43,10 @@ type Command string
 const (
 	CommandPing  Command = "PING"
 	CommandState Command = "STATE"
+
+	// CommandMotion takes a camera's key, and is answered with how long the hub
+	// wants that camera for, in whole seconds.
+	CommandMotion Command = "MOTION"
 )
 
 // State is what the upstream agent reports about its link to the hub.
@@ -57,16 +62,21 @@ const (
 	StateUp State = "UP"
 )
 
-// DefaultTimeout bounds one exchange with the upstream agent. Both its verbs
-// answer from memory, so this only fires on an agent that is wedged.
+// DefaultTimeout bounds one exchange with the upstream agent. It is above
+// ReportTimeout, so that a hub which does not answer a report is what the caller
+// is told of, and not an agent that is slow.
 const DefaultTimeout = 5 * time.Second
+
+// ReportTimeout is how long the upstream agent waits for the hub's answer to a
+// CommandMotion. The other verbs answer from memory.
+const ReportTimeout = 3 * time.Second
 
 // ParseCommand recognises the plain text form of a command. An unknown verb is
 // an error rather than a default, so that a controller from a newer revision
 // gets a refusal it can log instead of silence.
 func ParseCommand(verb string) (Command, error) {
 	switch cmd := Command(verb); cmd {
-	case CommandPing, CommandState:
+	case CommandPing, CommandState, CommandMotion:
 		return cmd, nil
 	case "":
 		return "", errors.New("empty command")
@@ -85,16 +95,18 @@ func ParseState(token string) (State, error) {
 	}
 }
 
-// UpstreamController is what a consumer needs in order to inspect the link to
-// the hub. It is the canonical name for that contract, declared here beside the
-// vocabulary so that every consumer depends on one declaration.
+// UpstreamController is what a consumer needs of the link to the hub: to inspect
+// it, and to tell the hub of a motion. It is the canonical name for that
+// contract, declared here beside the vocabulary so that every consumer depends
+// on one declaration.
 //
-// Nothing in the process holds one yet; the upstream agent takes its orders
-// from the hub, not from the bus. It exists so that a supervisor or a CLI can
-// ask whether the link is up.
+// A camera agent holds one, for Motion alone, when the configuration has its
+// motion reported. Ping and State are for a supervisor or a CLI that would ask
+// whether the link is up, and nothing in the process does yet.
 type UpstreamController interface {
 	Ping() error
 	State() (State, error)
+	Motion(camID string) (lease time.Duration, err error)
 	Close() error
 }
 
@@ -151,4 +163,29 @@ func (c *Client) State() (State, error) {
 	}
 	st, err := ParseState(arg)
 	return st, err
+}
+
+// Motion tells the hub that something moves in front of a camera, and returns
+// how long the hub wants the camera for because of it. It fails while the link
+// is down, and with a hub that takes no reports.
+func (c *Client) Motion(camID string) (lease time.Duration, err error) {
+	arg, err := c.bus.Do(string(CommandMotion), camID)
+	if err != nil {
+		return 0, err
+	}
+	return ParseLease(arg)
+}
+
+// EncodeLease is the plain text form of a lease: whole seconds.
+func EncodeLease(lease time.Duration) string {
+	return strconv.FormatInt(int64(lease/time.Second), 10)
+}
+
+// ParseLease recognises it.
+func ParseLease(token string) (time.Duration, error) {
+	seconds, err := strconv.ParseUint(token, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("lease %q %w", token, errkind.ErrNotValid)
+	}
+	return time.Duration(seconds) * time.Second, nil
 }

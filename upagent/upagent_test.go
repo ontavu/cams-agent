@@ -503,10 +503,124 @@ func TestBus_UnknownVerbRefused(t *testing.T) {
 	}
 }
 
+// fakeReporter is a hub's Report, which answers every camera the same.
+type fakeReporter struct {
+	lease uint32
+	err   error
+
+	got      []*pb.ReportRequest
+	accounts [][]string
+	bounded  bool
+}
+
+func (f *fakeReporter) Report(ctx context.Context, in *pb.ReportRequest, _ ...grpc.CallOption) (*pb.ReportAnswer, error) {
+	md, _ := metadata.FromOutgoingContext(ctx)
+	f.got = append(f.got, in)
+	f.accounts = append(f.accounts, md[wire.KeyUser])
+	_, f.bounded = ctx.Deadline()
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &pb.ReportAnswer{LeaseSeconds: f.lease}, nil
+}
+
+// A motion told over the bus is the hub's to answer, under the account every
+// other call names, and in a time that leaves the bus to the others.
+func TestBus_Motion(t *testing.T) {
+	us, cli := serveAgent(t)
+	hub := &fakeReporter{lease: 60}
+	us.reports.Store(&reports{hub: hub})
+
+	lease, err := cli.Motion("front-door")
+	if err != nil || lease != time.Minute {
+		t.Fatalf("Motion = %v, %v; want the hub's minute", lease, err)
+	}
+	if len(hub.got) != 1 || hub.got[0].GetId().GetStream() != "front-door" ||
+		hub.got[0].GetKind() != pb.EventKind_EVENT_KIND_MOTION {
+		t.Errorf("the hub was told %v, want one motion of front-door", hub.got)
+	}
+	if !slices.Equal(hub.accounts[0], []string{"someone"}) {
+		t.Errorf("the report names the account %q", hub.accounts[0])
+	}
+	if !hub.bounded {
+		t.Error("a hub that never answers would hold the bus for good")
+	}
+}
+
+func TestBus_MotionWithNoLink(t *testing.T) {
+	_, cli := serveAgent(t)
+	if lease, err := cli.Motion("cam"); err == nil {
+		t.Fatalf("a motion was told to nobody, for %v", lease)
+	}
+	if err := cli.Ping(); err != nil {
+		t.Fatalf("the agent stopped serving: %v", err)
+	}
+}
+
+// A hub older than the call is asked once a connection, and one that refuses a
+// camera is asked again: only the first says something of the hub.
+func TestBus_MotionTheHubRefuses(t *testing.T) {
+	for _, tc := range []struct {
+		code codes.Code
+		want int
+	}{
+		{codes.Unimplemented, 1},
+		{codes.FailedPrecondition, 3},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			us, cli := serveAgent(t)
+			hub := &fakeReporter{err: status.Error(tc.code, "no")}
+			us.reports.Store(&reports{hub: hub})
+			for range 3 {
+				if _, err := cli.Motion("cam"); err == nil {
+					t.Fatal("a refusal was taken for a lease")
+				}
+			}
+			if len(hub.got) != tc.want {
+				t.Errorf("the hub was asked %d times, want %d", len(hub.got), tc.want)
+			}
+		})
+	}
+}
+
+// The way to the hub is there for as long as the connection, and no longer.
+func TestConnectAndServe_CarriesTheReports(t *testing.T) {
+	hub := &refusingHub{}
+	dial, _ := serveRefusing(t, hub)
+	us := newDialingAgent(t, dial, time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- us.connectAndServe(ctx) }()
+
+	for deadline := time.Now().Add(10 * time.Second); us.reports.Load() == nil; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("a connection that is up carries no report")
+		}
+	}
+	if lease, err := us.reportMotion(ctx, "cam"); err != nil || lease != 7*time.Second {
+		t.Errorf("reportMotion = %v, %v; want the hub's 7s", lease, err)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("connectAndServe: %v", err)
+	}
+	if us.reports.Load() != nil {
+		t.Error("a report could still go to a connection that is closed")
+	}
+}
+
 // TestBus_ArgumentRefused pins that neither verb takes one, rather than
-// quietly ignoring whatever arrives.
+// quietly ignoring whatever arrives; and that a motion without a camera is one
+// of none.
 func TestBus_ArgumentRefused(t *testing.T) {
 	us, _ := serveAgent(t)
+	us.reports.Store(&reports{hub: &fakeReporter{}})
+	if reply, _ := us.dispatch(context.Background(), string(upctrl.CommandMotion), ""); string(reply) == "OK 0" {
+		t.Error("a motion in front of no camera was told to the hub")
+	}
 
 	for _, verb := range []string{string(upctrl.CommandPing), string(upctrl.CommandState)} {
 		reply, _ := us.dispatch(context.Background(), verb, "unexpected")
@@ -944,6 +1058,10 @@ func (h *refusingHub) Register(context.Context, *pb.RegisterRequest) (*pb.None, 
 		return nil, h.register
 	}
 	return &pb.None{}, nil
+}
+
+func (h *refusingHub) Report(context.Context, *pb.ReportRequest) (*pb.ReportAnswer, error) {
+	return &pb.ReportAnswer{LeaseSeconds: 7}, nil
 }
 
 func (h *refusingHub) Control(stream pb.Controller_ControlServer) error {
