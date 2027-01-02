@@ -99,6 +99,11 @@ type fakeRTSP struct {
 	addr     string
 	accepted atomic.Int32 // connections opened to it
 
+	// after, when set, is told of each request once it is answered, with the
+	// connection it came by: a camera also sends what nobody asked for. Set
+	// before the agent plays, and only read after.
+	after func(conn net.Conn, req *base.Request)
+
 	mu      sync.Mutex
 	methods []string
 	auths   []string // every Authorization header it was sent
@@ -144,6 +149,9 @@ func newFakeRTSP(t *testing.T, answer func(f *fakeRTSP, req *base.Request) base.
 			}
 			if _, err := conn.Write(raw); err != nil {
 				return
+			}
+			if f.after != nil {
+				f.after(conn, &req)
 			}
 		}
 	}
@@ -218,14 +226,22 @@ func redirectingTo(target func() string) func(*fakeRTSP, *base.Request) base.Res
 // playWithCredentials runs one camera agent, configured with the camera's
 // account, against the stream URI uri, and asks it to PLAY. It makes a single
 // attempt: the agent is built with NoRetry.
-func playWithCredentials(t *testing.T, uri string) {
+//
+// The controller is returned for a test that has more to ask of the agent.
+func playWithCredentials(t *testing.T, uri string) *camctrl.Client {
+	t.Helper()
+	return playInto(t, uri, mediaEndpoint(t))
+}
+
+// playInto is playWithCredentials with an upstream of the test's own.
+func playInto(t *testing.T, uri, mediaURL string) *camctrl.Client {
 	t.Helper()
 
 	id := fmt.Sprintf("cam-%s-%d", t.Name(), time.Now().UnixNano())
 	busURL := "inproc://cams/test/" + id
 	appliance := &fakeAppliance{uuid: id, uri: uri}
 
-	agent, err := camagent.New(appliance, busURL, mediaEndpoint(t),
+	agent, err := camagent.New(appliance, busURL, mediaURL,
 		camagent.NoRetry(), camagent.WithCredentials(camUser, camPassword))
 	if err != nil {
 		t.Fatalf("camagent.New: %v", err)
@@ -250,6 +266,7 @@ func playWithCredentials(t *testing.T, uri string) {
 	if err := ctl.Play(); err != nil {
 		t.Fatalf("Play: %v", err)
 	}
+	return ctl
 }
 
 // assertNoCredentials fails the test if s carries the camera's password in any
