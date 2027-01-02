@@ -13,7 +13,7 @@
 
 # The toolchain, the release .github/workflows/ci.yml pins too: the two move
 # together. Then the distribution the runtime stage runs on.
-ARG GO_VERSION=1.27.1
+ARG GO_VERSION=1.27.5
 ARG UBUNTU_VERSION=26.04
 
 #----------------------------------------------------------------------------#

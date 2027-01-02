@@ -125,7 +125,8 @@ func serveMic(t *testing.T, medias ...*description.Media) (*micServer, rtspMicro
 		t.Fatal(err)
 	}
 	t.Cleanup(h.stream.Close)
-	cam := &Agent{id: "cam", onvifClient: profileAt("rtsp://" + server.NetListener().Addr().String() + "/live")}
+	cam := &Agent{id: "cam", onvifClient: profileAt("rtsp://" + server.NetListener().Addr().String() + "/live"),
+		profilesTimeout: profilesTimeout}
 	return h, rtspMicrophone{cam: cam}
 }
 

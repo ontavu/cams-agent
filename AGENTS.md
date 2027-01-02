@@ -208,8 +208,9 @@ Every goroutine has an end that is reachable from the outside.
 * Whoever cancels also waits. A `Cancel()` with no matching `Wait()` lets the process
   tear down while work is still running.
 * A library that knows nothing about contexts needs an explicit bridge. See
-  `runStreamOnce` in `camagent/stream.go`, where a watcher goroutine closes the RTSP
-  client in order to release `Client.Wait()`.
+  `runStreamOnce` in `camagent/stream.go`, where a `context.AfterFunc` closes the RTSP
+  client in order to release whichever call to it is under way, from the first exchange
+  to `Client.Wait()`.
 * Watch for the deadlock shape where every member of a group waits on a cancellation
   that only that group's own `Wait()` could ever produce.
 

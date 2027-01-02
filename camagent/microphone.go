@@ -183,7 +183,7 @@ func (m rtspMicrophone) session(ctx context.Context, use func(context.Context, s
 	if err != nil {
 		return err
 	}
-	client := m.cam.rtspClient(source)
+	client, undecodable := m.cam.rtspClient(source)
 	if err := client.Start(); err != nil {
 		return fmt.Errorf("start: %w", err)
 	}
@@ -193,15 +193,18 @@ func (m rtspMicrophone) session(ctx context.Context, use func(context.Context, s
 	stop := context.AfterFunc(ctx, client.Close)
 	defer stop()
 
-	desc, _, err := client.Describe(source)
+	desc, _, err := describe(client, source)
 	if err != nil {
-		return fmt.Errorf("describe: %w", err)
+		return err
 	}
 	track, err := soundTrackOf(desc.Medias)
 	if err != nil {
 		return err
 	}
 	err = use(ctx, soundSession{client: client, base: desc.BaseURL, track: track})
+	if n := undecodable.Load(); n > 0 {
+		m.cam.debug().Uint64("undecodable", n).Msg("sound packets that could not be read")
+	}
 	var terminated liberrors.ErrClientTerminated
 	if errors.As(err, &terminated) && ctx.Err() != nil {
 		return ctx.Err()
